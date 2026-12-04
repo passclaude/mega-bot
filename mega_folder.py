@@ -1,21 +1,5 @@
 """
-mega_folder.py — folder support for the Mega bot (v3 — auto-detecting key schemes).
-
-WHY THIS FILE EXISTS
-The mega.py library downloads single files only. This module adds the
-missing piece for public FOLDER links:
-
-  1. Parse the folder link  ->  folder ID + folder "share key".
-  2. Ask Mega's API for the folder's file list. For anonymous folder access,
-     Mega requires the URL parameter &n=<folder id> — we add it automatically.
-  3. Everything inside is encrypted. Mega has used SEVERAL generations of
-     key-hiding over the years, so instead of guessing, we try every known
-     scheme for every file and keep the one that successfully decrypts a
-     real file name (a wrong key can never produce valid JSON — the test
-     is self-verifying).
-  4. For each file we build its own normal single-file link
-     (https://mega.nz/#!id!key) and let mega.py's proven downloader do the
-     actual download + decryption + integrity checking.
+mega_folder.py — folder support for the Mega bot (v5 — maximum scheme hunt).
 """
 
 import base64
@@ -45,7 +29,7 @@ FOLDER_LINK_RE = re.compile(
 )
 
 
-# ── Folder-specific error types (bot.py turns these into friendly messages) ──
+# ── Folder-specific error types ──────────────────────────────────────────────
 class MegaFolderError(Exception):
     """Base class for folder problems."""
 
@@ -59,7 +43,15 @@ class MegaFolderMissing(MegaFolderError):
 
 
 class MegaFolderTooBig(MegaFolderError):
-    """Folder exceeds our safety limits (too many files / too much data)."""
+    """Folder exceeds our safety limits."""
+
+
+class MegaFolderDebugError(MegaFolderError):
+    """Carries raw diagnostic data for the developer."""
+
+
+class MegaFolderDebugBadKey(MegaFolderBadKey, MegaFolderDebugError):
+    """Bad key + raw diagnostic data."""
 
 
 # ── Tiny helpers for Mega's encryption format ────────────────────────────────
@@ -90,10 +82,7 @@ def _safe_filename(name):
     return name
 
 
-# ── Talking to the Mega API anonymously ──────────────────────────────────────
-# For anonymous folder access, Mega requires '&n=<folder id>' on every API
-# call. We add it automatically, but ONLY for calls made by the folder code
-# (a thread-local flag), so normal single-file downloads are never touched.
+# ── Talking to the Mega API anonymously (&n=<folder id> context) ─────────────
 
 _thread_context = threading.local()
 _original_post = requests.post
@@ -106,13 +95,10 @@ def _posting(url, *args, **kwargs):
     return _original_post(url, *args, **kwargs)
 
 
-# Install the wrapper once (it only acts when a folder context is active).
 requests.post = _posting
 
 
 class _folder_context:
-    """Usage:  with _folder_context(folder_id):  ...api calls..."""
-
     def __init__(self, folder_id):
         self.folder_id = folder_id
 
@@ -126,7 +112,6 @@ class _folder_context:
 
 
 def _mega_error(code):
-    """Turn Mega's numeric error codes into friendly exceptions."""
     if code == -9:
         return MegaFolderMissing("Mega says this folder does not exist (deleted, or link is incomplete).")
     if code == -11:
@@ -136,10 +121,7 @@ def _mega_error(code):
     return MegaFolderError(f"Mega returned error code {code}.")
 
 
-# ── The decryption detective ─────────────────────────────────────────────────
-# Mega has used several generations of key-hiding. For each file we generate
-# every plausible AES key and keep the one that successfully decrypts the
-# file's attributes into valid JSON (impossible by accident → self-verifying).
+# ── The decryption detective: try EVERY known scheme, self-verify ────────────
 
 def _decrypt_attributes(at_b64, key16, extra_keys=()):
     """Try to decrypt a node's attributes with the given AES keys, using both
@@ -173,31 +155,49 @@ def _decrypt_attributes(at_b64, key16, extra_keys=()):
 
 
 def _node_key_candidates(k_field, share_key_raw):
-    """Yield (aes_key16, link_key_b64) guesses for one node's key, covering
-    every key-hiding scheme Mega has used over the years."""
+    """Yield (aes_key16, link_key_b64) guesses for one node's key — covering
+    every key-hiding scheme Mega has used over the years. The caller verifies
+    each guess by decrypting the file name (wrong schemes can never fake that)."""
     chosen = k_field
     for pair in k_field.split(","):
         if ":" in pair:
-            chosen = pair.split(":", 1)[1]   # take the key part of an entry
+            chosen = pair.split(":", 1)[1]
             break
     try:
         raw = _b64url_decode(chosen)
     except Exception:
         return
+    sk = share_key_raw[:16]
     if len(raw) == 16:
         # LEGACY generation: the 16 bytes are the AES key themselves.
         yield raw, _b64url_encode(raw)
+        # (in case even legacy keys are XOR-hidden with the share key)
+        xored = bytes(a ^ b for a, b in zip(raw, sk))
+        yield xored, _b64url_encode(xored)
+        dec = AES.new(sk, AES.MODE_ECB).decrypt(raw)
+        yield dec, _b64url_encode(dec)
     elif len(raw) == 32:
-        # V2 generation: the 32 hidden bytes could be hidden three ways…
-        variants = [raw]                                                    # plain
-        variants.append(bytes(b ^ share_key_raw[i % len(share_key_raw)]
-                              for i, b in enumerate(raw)))                  # xor share key
-        variants.append(AES.new(share_key_raw, AES.MODE_ECB).decrypt(raw))  # aes-ecb
-        for dec in variants:
-            # Style 1: AES key = xor of halves; full 32-byte key rides in the link.
-            yield _xor_halves(dec), _b64url_encode(dec)
-            # Style 2: AES key = first half; the link carries just those 16 bytes.
-            yield dec[:16], _b64url_encode(dec[:16])
+        first, tail = raw[:16], raw[16:]
+        # The 32 hidden bytes might relate to the real key in several ways:
+        hidden = [
+            raw,                                                    # plain
+            bytes(a ^ b for a, b in zip(raw, sk + sk)),             # xor share key
+            AES.new(sk, AES.MODE_ECB).decrypt(raw),                 # aes-ecb decrypt
+        ]
+        for data in hidden:
+            # v2 rule: AES key = xor of the two halves
+            yield _xor_halves(data), _b64url_encode(data)
+            # alternative: AES key = simply the first half
+            yield data[:16], _b64url_encode(data[:16])
+        # alternative: only the first half was hidden, the tail rides along
+        dec_first = AES.new(sk, AES.MODE_ECB).decrypt(first)
+        yield _xor_halves(dec_first + tail), _b64url_encode(dec_first + tail)
+        yield dec_first, _b64url_encode(dec_first)
+        xor_first = bytes(a ^ b for a, b in zip(first, sk))
+        yield _xor_halves(xor_first + tail), _b64url_encode(xor_first + tail)
+        yield xor_first, _b64url_encode(xor_first)
+        # last resort: maybe the tail is the real key
+        yield tail, _b64url_encode(tail)
 
 
 def _list_folder(folder_id, key_b64):
@@ -209,6 +209,7 @@ def _list_folder(folder_id, key_b64):
         ("B (n=url only)",     {"a": "f", "c": 1, "r": 1}),
     ]
     nodes = None
+    bodies = []
     for label, payload in variants:
         try:
             with _folder_context(folder_id):
@@ -219,6 +220,7 @@ def _list_folder(folder_id, key_b64):
                 )
             logger.info("Folder listing %s -> HTTP %s | body: %s",
                         label, response.status_code, response.text[:400])
+            bodies.append(f"{label}: {response.text[:400]}")
             result = response.json()[0]
             if isinstance(result, int):
                 logger.info("Folder listing %s -> Mega error code: %s", label, result)
@@ -229,13 +231,25 @@ def _list_folder(folder_id, key_b64):
                 break
         except Exception as exc:
             logger.info("Folder listing %s -> failed: %r", label, exc)
+            bodies.append(f"{label}: FAILED {exc!r}")
     if not nodes:
-        raise MegaFolderError(
-            "Could not read the folder's file list from Mega (empty or unexpected "
-            "answer). Try again in a minute, or send /cancel.")
+        raise MegaFolderDebugError(
+            "Could not read the folder's file list from Mega. Raw answers: "
+            + " | ".join(bodies))
     file_nodes = [n for n in nodes if n.get("t") == 0]
     if not file_nodes:
-        raise MegaFolderError("That folder has no files inside it (only empty subfolders?).")
+        raise MegaFolderDebugError(
+            f"Listing worked but the folder has NO file nodes inside it "
+            f"({len(nodes)} nodes — all subfolders, no files). "
+            f"Raw body: {bodies[0] if bodies else ''}")
+
+    # Sanity check: the root folder's own name should decrypt with the URL key.
+    root_name = None
+    root_node = nodes[0] if nodes and nodes[0].get("t") == 1 else None
+    if root_node and root_node.get("a"):
+        root_name = _decrypt_attributes(root_node["a"], share_key16,
+                                        extra_keys=(share_key_raw,))
+    logger.info("Share-key sanity check: root folder name decoded = %r", root_name)
 
     prepared, decoded = [], 0
     for node in file_nodes:
@@ -257,8 +271,10 @@ def _list_folder(folder_id, key_b64):
         return prepared
     logger.info("No node could be decoded. First node raw data: %s",
                 json.dumps(file_nodes[0])[:600])
-    raise MegaFolderBadKey(
-        "Could not decode any file names with this key — the key looks wrong.")
+    raise MegaFolderDebugBadKey(
+        "Could not decode any file names with this key. "
+        f"Root name decoded: {root_name!r} | Files: {len(file_nodes)}. "
+        "First node raw data: " + json.dumps(file_nodes[0])[:600])
 
 
 def _new_client():
