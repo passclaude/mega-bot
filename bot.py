@@ -283,6 +283,10 @@ async def process_job(update, context):
             except Exception as exc:
                 kind = classify_mega_error(exc)
                 logger.info("Mega download failed (%s): %s", kind, exc)
+                              if kind == "badkey" and isinstance(exc, mega_folder.MegaFolderDebugError):
+                    await say(bot, chat_id,
+                              "🔬 DEBUG DATA — copy this ENTIRE message and send it "
+                              "to the developer:\n" + str(exc)[:3000])
                 if kind == "badkey":
                     state["stage"] = "mega_wait_key"     # PAUSE: ask for the key
                     thing = "folder" if state["kind"] == "folder" else "link"
