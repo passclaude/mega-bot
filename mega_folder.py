@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 
 import requests
-from Crypto.Cipher import AES          # encryption lib (comes with mega.py/pyzipper)
+from Crypto.Cipher import AES
 
 from mega import Mega
 from mega.errors import RequestError
@@ -29,7 +29,6 @@ FOLDER_LINK_RE = re.compile(
 )
 
 
-# ── Folder-specific error types ──────────────────────────────────────────────
 class MegaFolderError(Exception):
     """Base class for folder problems."""
 
@@ -54,8 +53,6 @@ class MegaFolderDebugBadKey(MegaFolderBadKey, MegaFolderDebugError):
     """Bad key + raw diagnostic data."""
 
 
-# ── Tiny helpers for Mega's encryption format ────────────────────────────────
-
 def _b64url_decode(text):
     text = text.replace("-", "+").replace("_", "/")
     text += "=" * (-len(text) % 4)
@@ -67,7 +64,6 @@ def _b64url_encode(raw):
 
 
 def _xor_halves(raw):
-    """Mega's 'v2' keys are 32 bytes; the real AES key is the two halves XOR-ed."""
     return bytes(a ^ b for a, b in zip(raw[:16], raw[16:]))
 
 
@@ -81,8 +77,6 @@ def _safe_filename(name):
     name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name)
     return name
 
-
-# ── Talking to the Mega API anonymously (&n=<folder id> context) ─────────────
 
 _thread_context = threading.local()
 _original_post = requests.post
@@ -121,11 +115,7 @@ def _mega_error(code):
     return MegaFolderError(f"Mega returned error code {code}.")
 
 
-# ── The decryption detective: try EVERY known scheme, self-verify ────────────
-
 def _decrypt_attributes(at_b64, key16, extra_keys=()):
-    """Try to decrypt a node's attributes with the given AES keys, using both
-    known block modes (ECB and CBC-with-key-as-IV). Returns the name or None."""
     keys = [key16] + list(extra_keys)
     try:
         at = _b64url_decode(at_b64)
@@ -140,10 +130,10 @@ def _decrypt_attributes(at_b64, key16, extra_keys=()):
                     plain = AES.new(key, AES.MODE_ECB).decrypt(at)
                 else:
                     plain = AES.new(key, AES.MODE_CBC, key).decrypt(at)
-                plain = plain[:-16]                        # last 16 bytes = MAC
+                plain = plain[:-16]
                 pad = plain[-1]
                 if 0 < pad < 16:
-                    plain = plain[:-pad]                   # strip padding
+                    plain = plain[:-pad]
                 plain = plain.rstrip(b"\x00").strip()
                 data = json.loads(plain.decode("utf-8", "replace"))
                 name = data.get("n")
@@ -155,9 +145,6 @@ def _decrypt_attributes(at_b64, key16, extra_keys=()):
 
 
 def _node_key_candidates(k_field, share_key_raw):
-    """Yield (aes_key16, link_key_b64) guesses for one node's key — covering
-    every key-hiding scheme Mega has used over the years. The caller verifies
-    each guess by decrypting the file name (wrong schemes can never fake that)."""
     chosen = k_field
     for pair in k_field.split(","):
         if ":" in pair:
@@ -169,7 +156,6 @@ def _node_key_candidates(k_field, share_key_raw):
         return
     sk = share_key_raw[:16]
     if len(raw) == 16:
-        # LEGACY generation: the 16 bytes are the AES key themselves.
         yield raw, _b64url_encode(raw)
         xored = bytes(a ^ b for a, b in zip(raw, sk))
         yield xored, _b64url_encode(xored)
@@ -177,30 +163,24 @@ def _node_key_candidates(k_field, share_key_raw):
         yield dec, _b64url_encode(dec)
     elif len(raw) == 32:
         first, tail = raw[:16], raw[16:]
-        # The 32 hidden bytes might relate to the real key in several ways:
         hidden = [
-            raw,                                                    # plain
-            bytes(a ^ b for a, b in zip(raw, sk + sk)),             # xor share key
-            AES.new(sk, AES.MODE_ECB).decrypt(raw),                 # aes-ecb decrypt
+            raw,
+            bytes(a ^ b for a, b in zip(raw, sk + sk)),
+            AES.new(sk, AES.MODE_ECB).decrypt(raw),
         ]
         for data in hidden:
-            # v2 rule: AES key = xor of the two halves
             yield _xor_halves(data), _b64url_encode(data)
-            # alternative: AES key = simply the first half
             yield data[:16], _b64url_encode(data[:16])
-        # alternative: only the first half was hidden, the tail rides along
         dec_first = AES.new(sk, AES.MODE_ECB).decrypt(first)
         yield _xor_halves(dec_first + tail), _b64url_encode(dec_first + tail)
         yield dec_first, _b64url_encode(dec_first)
         xor_first = bytes(a ^ b for a, b in zip(first, sk))
         yield _xor_halves(xor_first + tail), _b64url_encode(xor_first + tail)
         yield xor_first, _b64url_encode(xor_first)
-        # last resort: maybe the tail is the real key
         yield tail, _b64url_encode(tail)
 
 
 def _list_folder(folder_id, key_b64):
-    """List everything inside the folder (files only), decoded."""
     share_key_raw = _folder_share_key(key_b64)
     share_key16 = share_key_raw[:16]
     variants = [
@@ -242,7 +222,6 @@ def _list_folder(folder_id, key_b64):
             f"({len(nodes)} nodes — all subfolders, no files). "
             f"Raw body: {bodies[0] if bodies else ''}")
 
-    # Sanity check: the root folder's own name should decrypt with the URL key.
     root_name = None
     root_node = nodes[0] if nodes and nodes[0].get("t") == 1 else None
     if root_node and root_node.get("a"):
@@ -276,20 +255,32 @@ def _list_folder(folder_id, key_b64):
         "First node raw data: " + json.dumps(file_nodes[0])[:600])
 
 
+def _send_debug_to_channel(text):
+    """Deliver diagnostic data straight to your Telegram channel."""
+    try:
+        token = os.getenv("BOT_TOKEN", "").strip()
+        channel = os.getenv("CHANNEL_ID", "").strip()
+        if not token or not channel:
+            return
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": channel, "text": "🔬 DEBUG DATA:\n" + text[:4000]},
+            timeout=30,
+        )
+    except Exception as exc:
+        logger.warning("Debug message could not be sent: %r", exc)
+
+
 def _new_client():
     mega = Mega()
     email = os.getenv("MEGA_EMAIL") or None
     password = os.getenv("MEGA_PASSWORD") or None
     if email and password:
         return mega.login(email, password)
-    return mega.login()                      # anonymous session
+    return mega.login()
 
-
-# ── The main entry point used by bot.py ──────────────────────────────────────
 
 def download_folder_sync(folder_id, key_b64, dest_dir, max_files=100, max_total_mb=1500):
-    """Download EVERY file from a public Mega folder into dest_dir.
-    Returns (list_of_paths, list_of_notes)."""
     if not key_b64:
         raise MegaFolderBadKey("This folder link has no key (the part after #).")
     folder_id, key_b64 = folder_id.strip(), key_b64.strip()
@@ -312,13 +303,11 @@ def download_folder_sync(folder_id, key_b64, dest_dir, max_files=100, max_total_
         raw_name = _safe_filename(info["name"]) or f"mega_file_{info['handle']}"
         base, ext = os.path.splitext(raw_name)
         final_name, bump = raw_name, 1
-        while final_name.lower() in seen:          # avoid two files with one name
+        while final_name.lower() in seen:
             final_name = f"{base}_{bump}{ext}"
             bump += 1
         seen.add(final_name.lower())
 
-        # Build a normal single-file link for this file, then let mega.py do
-        # the download with its proven decrypt + integrity-check code.
         link = f"https://mega.nz/#!{info['handle']}!{info['link_key']}"
         staging = dest / f"_part_{index:03d}"
         staging.mkdir(parents=True, exist_ok=True)
@@ -329,8 +318,6 @@ def download_folder_sync(folder_id, key_b64, dest_dir, max_files=100, max_total_
                 try:
                     client.download_url(link, dest_path=str(staging), progress=False)
                 except RequestError:
-                    # Retry once with the folder context flag — some Mega
-                    # answers need it, some don't.
                     client.download_url(link, dest_path=str(staging), progress=False)
             downloaded = [p for p in staging.iterdir() if p.is_file()]
             if not downloaded:
