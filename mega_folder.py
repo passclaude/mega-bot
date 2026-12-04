@@ -1,5 +1,6 @@
 """
-mega_folder.py — folder support for the Mega bot (v5 — maximum scheme hunt).
+mega_folder.py — folder support for the Mega bot (v5 — COMPLETE, with the
+expanded scheme hunt + debug data sent to the Telegram chat on failure).
 """
 
 import base64
@@ -171,7 +172,6 @@ def _node_key_candidates(k_field, share_key_raw):
     if len(raw) == 16:
         # LEGACY generation: the 16 bytes are the AES key themselves.
         yield raw, _b64url_encode(raw)
-        # (in case even legacy keys are XOR-hidden with the share key)
         xored = bytes(a ^ b for a, b in zip(raw, sk))
         yield xored, _b64url_encode(xored)
         dec = AES.new(sk, AES.MODE_ECB).decrypt(raw)
