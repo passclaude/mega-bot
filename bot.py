@@ -506,6 +506,8 @@ async def on_text(update, context):
     """Every normal (non-command) text message lands here — the dispatcher
     that keeps our little state machine moving."""
     msg = update.message
+      if msg is None:
+          return
     text = (msg.text or "").strip()
 
     # 0) Did the user FORWARD a message from a channel? Teach them the ID.
