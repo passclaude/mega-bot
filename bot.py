@@ -314,6 +314,10 @@ async def process_job(update, context):
                     await say(bot, chat_id,
                         "😬 Something unexpected went wrong while downloading. "
                         "Please send /cancel and try again.")
+                                  if isinstance(exc, mega_folder.MegaFolderDebugError):
+                    await say(bot, chat_id,
+                              "🔬 DEBUG DATA — copy this ENTIRE message and send it "
+                              "to the developer:\n" + str(exc)[:3000])
                 await finish_job(context, state)
                 return
 
