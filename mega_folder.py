@@ -1,6 +1,5 @@
 """
-mega_folder.py — folder support for the Mega bot (v5 — COMPLETE, with the
-expanded scheme hunt + debug data sent to the Telegram chat on failure).
+mega_folder.py — folder support for the Mega bot (v5 — COMPLETE).
 """
 
 import base64
