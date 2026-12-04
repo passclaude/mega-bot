@@ -1,5 +1,5 @@
 """
-mega_folder.py — folder support for the Mega bot.
+mega_folder.py — folder support for the Mega bot (v2 — with detective logging).
 
 WHY THIS FILE EXISTS
 The mega.py library downloads single files only. This module adds the
@@ -9,11 +9,10 @@ missing piece for public FOLDER links:
   2. Ask Mega's API for the folder's file list. For anonymous folder access,
      Mega requires the URL parameter &n=<folder id> — we add it automatically.
   3. Everything inside is encrypted. We decrypt each file's name and key
-     using the share key (trying Mega's two known key-hiding schemes).
+     using the share key (trying Mega's known key-hiding schemes).
   4. For each file we build its own normal single-file link
      (https://mega.nz/#!id!key) and let mega.py's proven downloader do the
-     actual download + decryption + integrity checking, exactly like the
-     single-file flow that already works.
+     actual download + decryption + integrity checking.
 """
 
 import base64
@@ -148,7 +147,7 @@ def _decrypt_node_key(k_field, folder_id, share_key, mode):
         if chosen is None:
             chosen = key_b64
     raw = _b64url_decode(chosen if chosen is not None else k_field)
-    if mode == "aes":                     # Mega's two known key-hiding schemes:
+    if mode == "aes":                     # Mega's known key-hiding schemes:
         raw = AES.new(share_key, AES.MODE_ECB).decrypt(raw)
     else:                                 # "xor"
         raw = bytes(b ^ share_key[i % len(share_key)] for i, b in enumerate(raw))
@@ -172,21 +171,42 @@ def _list_folder(folder_id, key_b64):
     Mega hides keys two different ways depending on folder age — we try both
     and keep whichever successfully decrypts file names."""
     share_key = _folder_share_key(key_b64)
-    with _folder_context(folder_id):
-        response = requests.post(
-            f"{API_URL}?id={random.randint(10**6, 10**9)}",
-            data=json.dumps([{"a": "f", "c": 1, "r": 1}]),
-        )
-    result = response.json()[0]
-    if isinstance(result, int):
-        raise _mega_error(result)
-    nodes = result.get("f") or []
+    variants = [
+        ("A (n=url + p=body)", {"a": "f", "c": 1, "r": 1, "p": folder_id}),
+        ("B (n=url only)",     {"a": "f", "c": 1, "r": 1}),
+    ]
+    nodes = None
+    for label, payload in variants:
+        try:
+            with _folder_context(folder_id):
+                response = requests.post(
+                    f"{API_URL}?id={random.randint(10**6, 10**9)}",
+                    data=json.dumps([payload]),
+                    timeout=(30, 60),
+                )
+            logger.info("Folder listing %s -> HTTP %s | body: %s",
+                        label, response.status_code, response.text[:400])
+            result = response.json()[0]
+            if isinstance(result, int):
+                logger.info("Folder listing %s -> Mega error code: %s", label, result)
+                continue
+            nodes = result.get("f") or []
+            logger.info("Folder listing %s -> %d nodes returned", label, len(nodes))
+            if nodes:
+                break
+        except Exception as exc:
+            logger.info("Folder listing %s -> failed: %r", label, exc)
+    if not nodes:
+        raise MegaFolderError(
+            "Could not read the folder's file list from Mega (empty or unexpected "
+            "answer). Try again in a minute, or send /cancel.")
+    file_nodes = [n for n in nodes if n.get("t") == 0]
+    if not file_nodes:
+        raise MegaFolderError("That folder has no files inside it (only empty subfolders?).")
 
     for mode in ("xor", "aes"):
-        prepared, decoded_names = [], 0
-        for node in nodes:
-            if node.get("t") != 0:        # t == 1 would be a subfolder
-                continue
+        prepared, decoded = [], 0
+        for node in file_nodes:
             try:
                 raw = _decrypt_node_key(node.get("k", ""), folder_id, share_key, mode)
                 key16 = _xor_halves(raw) if len(raw) == 32 else raw
@@ -195,18 +215,24 @@ def _list_folder(folder_id, key_b64):
                 name = _decrypt_name(node.get("a", ""), key16)
                 if not name:
                     continue
-                decoded_names += 1
+                decoded += 1
                 prepared.append({
                     "handle": node["h"],
-                    "link_key": _b64url_encode(raw),   # key as it goes in a file link
+                    "link_key": _b64url_encode(raw),
                     "name": name,
                     "size": int(node.get("s", 0) or 0),
                 })
-            except Exception:
-                continue
-        if decoded_names > 0:
+            except Exception as exc:
+                logger.info("Name decrypt failed [%s] for node %s: %r",
+                            mode, node.get("h"), exc)
+        if decoded > 0:
+            logger.info("Folder key accepted using '%s' mode — %d/%d names decoded.",
+                        mode, decoded, len(file_nodes))
             return prepared
-    raise MegaFolderBadKey("Could not decrypt any file names with this key — the key looks wrong.")
+    logger.info("Could not decrypt any names. First node raw data: %s",
+                json.dumps(file_nodes[0])[:500])
+    raise MegaFolderBadKey(
+        "Could not decrypt any file names with this key — the key looks wrong.")
 
 
 def _new_client():
@@ -229,7 +255,6 @@ def download_folder_sync(folder_id, key_b64, dest_dir, max_files=100, max_total_
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Folder %s: listing contents…", folder_id)
     files = _list_folder(folder_id, key_b64)
     if len(files) > max_files:
         raise MegaFolderTooBig(f"folder contains {len(files)} files (limit: {max_files})")
