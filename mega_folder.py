@@ -1,18 +1,19 @@
 """
-mega_folder.py — v8.1
+mega_folder.py — v8.2
 
-MEGA access for the Telegram bot. Works WITHOUT any MEGA account:
-it uses MEGA's public-folder API only.
+MEGA access for the Telegram bot. Works WITHOUT any MEGA account.
 
-v8.1 — why normal folders were mis-flagged as "password-protected":
-The old code guessed ONE node as the folder root and required its name to
-decrypt with the link key; if that single guess failed, it demanded a
-password. Now every node is decrypted in a self-validating walk (a key only
-counts as recovered when that node's attributes decrypt into valid JSON),
-trying both known schemes (XOR for files, AES-ECB for folders) with both
-the parent's key and the link key. A password is requested ONLY when
-literally nothing can be decrypted. If a folder still fails, the raw node
-structure is dumped to the logs (search for "MEGA DEBUG").
+v8.2 fixes:
+* Downloads: files inside a folder share are NOT public file links, so
+  {"a":"g","p":<node>} returns ENOENT (-9). We now try every known request
+  format (share handle + node handle combinations) for the first file of a
+  folder, remember the winning one, and reuse it. The winner is logged.
+* Nested shares: responses contain a "cr" chain field with the share keys
+  of re-shared sub-trees, encrypted with the parent share key. We extract
+  them and unlock those subtrees too (this fixes the "N node(s) could not
+  be decrypted" counts).
+* Deeper walks (32 rounds) and debug logging for file names that won't
+  decrypt ("MEGA DEBUG file-name fallback").
 
 Used by bot.py:  open_link(), download_file(), public_file_link()
 """
@@ -138,7 +139,6 @@ def _parse_link(text):
     handle = m.group("fh") or m.group("ofh") or m.group("th") or m.group("tfh")
     key_first = m.group("fk") or m.group("ofk") or m.group("tk") or m.group("tfk") or ""
     key_parts = [key_first] if key_first else []
-    # password-protected links can carry extra '#salt' / '!tag' segments
     tail = text[m.end():]
     while tail[:1] in ("#", "!"):
         t = re.match(r"[A-Za-z0-9_-]+", tail[1:])
@@ -240,8 +240,7 @@ def _recover_key(enc_list, parent_keys, attr_b64):
 
 def _password_seed_keys(key_parts, password):
     """All plausible share-key candidates derived from the password
-    (PBKDF2-HMAC-SHA512, 100000 iterations; MEGA puts the salt in the link).
-    The walk itself validates which candidate is right."""
+    (PBKDF2-HMAC-SHA512, 100000 iterations; MEGA puts the salt in the link)."""
     decoded = []
     for part in key_parts:
         try:
@@ -279,6 +278,42 @@ def _password_seed_keys(key_parts, password):
     return seeds
 
 
+def _collect_extra_seeds(raw, seeds):
+    """Pull extra share keys out of the response's 'cr' chain field.
+    MEGA puts the keys of nested (re-shared) sub-trees there, encrypted
+    with the parent share key. Every candidate is validated implicitly:
+    wrong keys simply decrypt nothing."""
+    blobs = []
+
+    def walk(x):
+        if isinstance(x, str):
+            blobs.append(x)
+        elif isinstance(x, list):
+            for item in x:
+                walk(item)
+
+    if isinstance(raw, dict):
+        walk(raw.get("cr"))
+
+    known = list(seeds)
+    out = []
+    for b in blobs:
+        try:
+            enc = b64url_decode(b)
+        except Exception:
+            continue
+        if len(enc) != 16:
+            continue
+        for sk in known:
+            try:
+                cand = aes_ecb_decrypt(sk[:16], enc)
+            except Exception:
+                continue
+            if cand not in known and cand not in out:
+                out.append(cand)
+    return out
+
+
 def _try_unlock(nodes, seeds, handle):
     """Self-validating walk: recover every node key we can, starting from
     the seed keys. Returns {"name": ..., "files": [...]} or None when
@@ -290,8 +325,9 @@ def _try_unlock(nodes, seeds, handle):
     pending = [n for n in nodes if n.get("t") in (0, 1, 2)]
     resolved = {}          # node handle -> key bytes (validated via attrs)
     files = []
+    name_debug = []
 
-    for _ in range(8):     # tree-depth guard
+    for _ in range(32):    # tree-depth guard (breaks early when stuck)
         progress = False
         remaining = []
         for n in pending:
@@ -321,7 +357,16 @@ def _try_unlock(nodes, seeds, handle):
             resolved[n.get("h")] = key
             if n.get("t") == 0:
                 aes_key, iv = _file_aes_iv(key)
-                name = _attr_name(attrs, aes_key) or n.get("h", "file")
+                obj = _decrypt_attrs(attrs, aes_key)
+                name = None
+                if isinstance(obj, dict):
+                    nm = obj.get("n")
+                    if isinstance(nm, str) and nm:
+                        name = nm
+                if name is None:
+                    name = n.get("h", "file")
+                    if len(name_debug) < 3:
+                        name_debug.append((n.get("h"), obj))
                 files.append({
                     "handle": n.get("h"),
                     "name": name,
@@ -338,6 +383,10 @@ def _try_unlock(nodes, seeds, handle):
 
     if not resolved:
         return None
+
+    if name_debug:
+        log.info("MEGA DEBUG file-name fallback in %s (first 3): %r",
+                 handle, name_debug)
 
     # folder names (for nicer file paths) + the root folder name
     folder_names = {}
@@ -378,8 +427,7 @@ def _try_unlock(nodes, seeds, handle):
 
 
 def _debug_dump(handle, raw, nodes):
-    """Dump the response structure to the logs so hard failures can be
-    diagnosed from the Render log text alone."""
+    """Dump the response structure to the logs for diagnosis."""
     try:
         keys = list(raw.keys()) if isinstance(raw, dict) else str(type(raw))
         log.info("MEGA DEBUG folder=%s response-keys=%s nodes=%d",
@@ -390,6 +438,41 @@ def _debug_dump(handle, raw, nodes):
                      (n.get("k") or "")[:40], (n.get("a") or "")[:24])
     except Exception:
         log.exception("MEGA DEBUG dump failed")
+
+
+# ---------------------------------------------------------------------------
+# download-URL request variants (files inside a folder share are NOT
+# public file links, so the right combination must be discovered once
+# per folder and remembered)
+# ---------------------------------------------------------------------------
+
+_G_CACHE = {}   # folder handle -> ("OK", body, use_url_n) or ("FAILED", message)
+
+
+def _g_attempts(entry, folder_handle):
+    node = entry["handle"]
+    share = folder_handle
+    attempts = []
+    if share:
+        attempts.append(({"a": "g", "p": share, "n": node}, False))
+        attempts.append(({"a": "g", "n": node}, True))
+        attempts.append(({"a": "g", "p": node}, True))
+        attempts.append(({"a": "g", "p": node, "n": share}, False))
+        attempts.append(({"a": "g", "p": share, "n": node}, True))
+    else:
+        attempts.append(({"a": "g", "p": node}, False))
+    cached = _G_CACHE.get(share)
+    if cached is not None and cached[0] == "OK":
+        attempts.insert(0, (cached[1], cached[2]))
+    seen = set()
+    out = []
+    for body, use_url in attempts:
+        key = json.dumps(body, sort_keys=True) + "|" + str(use_url)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((body, use_url))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +498,7 @@ async def open_link(text, password=None):
     if not nodes:
         raise MegaError("Folder not found — is the link complete and still alive?")
 
-    # 1) normal folder link: the key after '#' unlocks the folder directly
+    # 1) normal folder link: the key after '#' unlocks the tree directly
     seeds = []
     try:
         plain = b64url_decode(key_parts[0])
@@ -424,6 +507,13 @@ async def open_link(text, password=None):
     except Exception:
         pass
 
+    # nested shares: pull their share keys out of the response's cr chain
+    for _ in range(3):
+        extra = _collect_extra_seeds(raw, seeds)
+        if not extra:
+            break
+        seeds.extend(extra)
+
     info = _try_unlock(nodes, seeds, handle)
     if info is not None:
         return {"type": "folder", "handle": handle, "folder_handle": handle,
@@ -431,7 +521,13 @@ async def open_link(text, password=None):
 
     # 2) nothing decrypted -> really password-protected: derive keys
     if password:
-        info = _try_unlock(nodes, _password_seed_keys(key_parts, password), handle)
+        pw_seeds = _password_seed_keys(key_parts, password)
+        for _ in range(3):
+            extra = _collect_extra_seeds(raw, pw_seeds)
+            if not extra:
+                break
+            pw_seeds.extend(extra)
+        info = _try_unlock(nodes, pw_seeds, handle)
         if info is not None:
             return {"type": "folder", "handle": handle, "folder_handle": handle,
                     "name": info["name"], "files": info["files"]}
@@ -468,27 +564,29 @@ async def _open_file_link(handle, key_b64):
 async def download_file(entry, folder_handle, dest_path):
     """Download one unlocked file and decrypt it on the fly into dest_path.
     (Chunk MACs are not verified — fine for this use case.)"""
-    attempts = [{"payload": {"a": "g", "p": entry["handle"]},
-                 "folder": folder_handle}]
-    if folder_handle:
-        attempts.append({"payload": {"a": "g", "p": entry["handle"],
-                                     "n": folder_handle},
-                         "folder": None})
+    cached = _G_CACHE.get(folder_handle)
+    if cached is not None and cached[0] == "FAILED":
+        raise MegaError(cached[1])
 
     url = None
     total = 0
     last_error = "MEGA gave no download URL"
-    for attempt in attempts:
+    for body, use_url in _g_attempts(entry, folder_handle):
         try:
-            raw = await _api(attempt["payload"], folder_handle=attempt["folder"])
+            raw = await _api(body, folder_handle=folder_handle if use_url else None)
         except MegaError as exc:
             last_error = str(exc)
             continue
-        url = raw.get("g")
-        total = int(raw.get("s") or entry.get("size") or 0)
-        if url:
+        if raw.get("g"):
+            url = raw["g"]
+            total = int(raw.get("s") or entry.get("size") or 0)
+            _G_CACHE[folder_handle] = ("OK", body, use_url)
+            log.info("g-request OK for folder %s body=%s url_n=%s",
+                     folder_handle, body, use_url)
             break
+        last_error = "MEGA gave no download URL for " + entry.get("name", "file")
     if not url:
+        _G_CACHE[folder_handle] = ("FAILED", last_error)
         raise MegaError(last_error)
 
     cipher = AES.new(entry["aes_key"], AES.MODE_CBC, entry["iv"])
