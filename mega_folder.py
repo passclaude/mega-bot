@@ -196,6 +196,12 @@ async def open_mega(url):
     async with httpx.AsyncClient(timeout=30) as client:
         data = await _api(client, [{"a": "f", "c": 1, "r": 1}], {"n": handle})
         nodes = data.get("f", [])
+                log.warning("MEGA reply: fields=%s nodes=%d", list(data.keys()), len(nodes))
+        for nd in nodes[:6]:
+            log.warning("  node h=%s p=%s t=%s kprefix=%s alen=%d",
+                        nd.get("h"), nd.get("p"), nd.get("t"),
+                        str(nd.get("k") or "").split(":")[0],
+                        len(nd.get("a") or ""))
         tree = _try_tree(nodes, key)
         if tree:
             log.info("Folder %s opened with the link key — %d file(s)",
