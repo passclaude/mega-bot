@@ -1,13 +1,17 @@
-"""mega_folder.py — v7.2 (fixes: pad misread as password-marker + name decryption)"""
+"""mega_folder.py — v7.3
+FIX: the key in a MEGA folder link IS the root folder's key. Use it directly
+for the root node; child nodes' keys are encrypted with it and decode as a chain.
+(The root node's own `k` attribute in the API response is the owner's stored
+copy, sealed with the owner's account key — it must be ignored.)"""
 
 import base64, hashlib, json, logging, re, time
 import httpx
 
 try:
-    from Crypto.Cipher import AES
+    from Crypto.Cipher import AES            # pycryptodome
     from Crypto.Util import Counter
 except ImportError:
-    from Cryptodome.Cipher import AES
+    from Cryptodome.Cipher import AES        # pycryptodomex
     from Cryptodome.Util import Counter
 
 API_URL = "https://g.api.mega.co.nz/cs"
@@ -49,9 +53,24 @@ def unmerge_file_key(k):
     a, b = k[:16], k[16:32]
     return bytes(x ^ y for x, y in zip(a, b)) + b
 
+def _name_from_json(obj):
+    if isinstance(obj, list) and obj:
+        first = obj[0]
+        if isinstance(first, str) and first.strip():
+            return first
+        if isinstance(first, dict):
+            n = first.get("n")
+            if isinstance(n, str) and n:
+                return n
+    if isinstance(obj, dict):
+        n = obj.get("n")
+        if isinstance(n, str) and n:
+            return n
+    return None
+
 def decrypt_attr(attr_b64, key16):
-    """Decrypt a node's `a` attribute -> its name, or None.
-    MEGA wraps the JSON name with padding bytes, so we locate the JSON array."""
+    """Decrypt a node's `a` attribute -> its name. MEGA wraps the JSON name
+    with padding bytes, so we locate the JSON instead of parsing the whole blob."""
     if not attr_b64:
         return None
     try:
@@ -59,15 +78,17 @@ def decrypt_attr(attr_b64, key16):
         i = text.find("[")
         while i >= 0:
             try:
-                arr, _ = json.JSONDecoder().raw_decode(text[i:])
-                if isinstance(arr, list) and arr:
-                    return str(arr[0])
+                obj, _ = json.JSONDecoder().raw_decode(text[i:])
+                name = _name_from_json(obj)
+                if name:
+                    return name
             except Exception:
                 pass
             i = text.find("[", i + 1)
+        obj, _ = json.JSONDecoder().raw_decode(text)
+        return _name_from_json(obj)
     except Exception:
-        pass
-    return None
+        return None
 
 _LINK_RE = re.compile(
     r"mega\.(?:nz|io)/(?:(folder|file)/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)"
@@ -106,43 +127,47 @@ async def _api(client, body, extra_params=None):
         raise MegaError(res)
     return res
 
-def _try_tree(nodes, share_key):
+def _try_tree(nodes, link_key):
     keys, result, remaining = {}, [], list(nodes)
     for _ in range(4):
         progressed, still = False, []
         for node in remaining:
             k = node.get("k")
-            if not isinstance(k, str) or ":" not in k or not node.get("h"):
-                continue
-            prefix, enc_b64 = k.split(":", 1)
-            try:
-                enc = b64d(enc_b64)
-            except Exception:
-                continue
-            cands = []
-            if prefix in keys and keys[prefix] != share_key:
-                cands.append(keys[prefix])
-            if share_key not in cands:
-                cands.append(share_key)
-            decoded = None
-            for ck in cands:
+            enc, prefix = None, None
+            if isinstance(k, str) and ":" in k and node.get("h"):
+                prefix, enc_b64 = k.split(":", 1)
                 try:
-                    dec = aes_ecb_decrypt(enc, ck)
+                    enc = b64d(enc_b64)
                 except Exception:
-                    continue
-                if len(dec) == 32:
-                    dec = unmerge_file_key(dec)
-                name = decrypt_attr(node.get("a"), dec[:16])
+                    enc = None
+            # candidate node keys:
+            node_keys = []
+            if enc is not None:
+                for ck in ([keys[prefix]] if prefix in keys else []) + [link_key]:
+                    try:
+                        dec = aes_ecb_decrypt(enc, ck)
+                    except Exception:
+                        continue
+                    if len(dec) == 32:
+                        dec = unmerge_file_key(dec)
+                    if dec not in node_keys:
+                        node_keys.append(dec)
+            # the link key itself IS the folder key (this is how the root works):
+            if link_key not in node_keys:
+                node_keys.append(link_key)
+            decoded = None
+            for nk in node_keys:
+                name = decrypt_attr(node.get("a"), nk[:16])
                 if name is not None:
-                    decoded = (dec, name)
+                    decoded = (nk, name)
                     break
             if decoded is None:
                 still.append(node)
                 continue
-            dec, name = decoded
-            keys[node["h"]] = dec
+            nk, name = decoded
+            keys[node["h"]] = nk
             n = dict(node)
-            n["_name"], n["_key"] = name, dec
+            n["_name"], n["_key"] = name, nk
             result.append(n)
             progressed = True
         remaining = still
@@ -173,7 +198,7 @@ async def open_mega(url):
         nodes = data.get("f", [])
         tree = _try_tree(nodes, key)
         if tree:
-            log.info("Folder %s opened with link key — %d file(s)",
+            log.info("Folder %s opened with the link key — %d file(s)",
                      handle, sum(1 for n in tree if n.get("t") == 0))
             return _folder_ok(handle, key_str, tree, False)
         log.warning("Link key did not decrypt folder %s — asking for password. First node: %s",
@@ -201,9 +226,13 @@ async def open_mega_with_password(url, password):
             salts.append(b64d(key_str))
         except Exception:
             pass
+        seen = set()
         for salt in salts:
             for dklen in (16, 32):
                 pw_key = hashlib.pbkdf2_hmac("sha512", pw, salt, 100_000, dklen=dklen)
+                if pw_key in seen:
+                    continue
+                seen.add(pw_key)
                 p_b64 = b64e(pw_key)
                 try:
                     data2 = await _api(client,
