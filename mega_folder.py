@@ -1,16 +1,17 @@
-"""mega_folder.py — v7.1 (httpx / python-telegram-bot stack)"""
+"""mega_folder.py — v7.2 (fixes: pad misread as password-marker + name decryption)"""
 
-import base64, hashlib, json, re, time
+import base64, hashlib, json, logging, re, time
 import httpx
 
 try:
-    from Crypto.Cipher import AES            # pycryptodome
+    from Crypto.Cipher import AES
     from Crypto.Util import Counter
 except ImportError:
-    from Cryptodome.Cipher import AES        # pycryptodomex
+    from Cryptodome.Cipher import AES
     from Cryptodome.Util import Counter
 
 API_URL = "https://g.api.mega.co.nz/cs"
+log = logging.getLogger("mega_folder")
 
 MEGA_ERRORS = {
     -1: "MEGA internal error", -2: "bad request", -3: "busy — try again",
@@ -49,13 +50,21 @@ def unmerge_file_key(k):
     return bytes(x ^ y for x, y in zip(a, b)) + b
 
 def decrypt_attr(attr_b64, key16):
+    """Decrypt a node's `a` attribute -> its name, or None.
+    MEGA wraps the JSON name with padding bytes, so we locate the JSON array."""
     if not attr_b64:
         return None
     try:
-        plain = aes_cbc_decrypt(b64d(attr_b64), key16).rstrip(b"\x00")
-        arr = json.loads(plain.decode("utf-8", "ignore"))
-        if isinstance(arr, list) and arr:
-            return str(arr[0])
+        text = aes_cbc_decrypt(b64d(attr_b64), key16).decode("utf-8", "ignore")
+        i = text.find("[")
+        while i >= 0:
+            try:
+                arr, _ = json.JSONDecoder().raw_decode(text[i:])
+                if isinstance(arr, list) and arr:
+                    return str(arr[0])
+            except Exception:
+                pass
+            i = text.find("[", i + 1)
     except Exception:
         pass
     return None
@@ -98,7 +107,6 @@ async def _api(client, body, extra_params=None):
     return res
 
 def _try_tree(nodes, share_key):
-    """Decrypt the node list with share_key. Returns nodes with _name/_key, or None if key is wrong."""
     keys, result, remaining = {}, [], list(nodes)
     for _ in range(4):
         progressed, still = False, []
@@ -111,13 +119,27 @@ def _try_tree(nodes, share_key):
                 enc = b64d(enc_b64)
             except Exception:
                 continue
-            dec = aes_ecb_decrypt(enc, keys.get(prefix, share_key))
-            if len(dec) == 32:
-                dec = unmerge_file_key(dec)
-            name = decrypt_attr(node.get("a"), dec[:16])
-            if name is None:
+            cands = []
+            if prefix in keys and keys[prefix] != share_key:
+                cands.append(keys[prefix])
+            if share_key not in cands:
+                cands.append(share_key)
+            decoded = None
+            for ck in cands:
+                try:
+                    dec = aes_ecb_decrypt(enc, ck)
+                except Exception:
+                    continue
+                if len(dec) == 32:
+                    dec = unmerge_file_key(dec)
+                name = decrypt_attr(node.get("a"), dec[:16])
+                if name is not None:
+                    decoded = (dec, name)
+                    break
+            if decoded is None:
                 still.append(node)
                 continue
+            dec, name = decoded
             keys[node["h"]] = dec
             n = dict(node)
             n["_name"], n["_key"] = name, dec
@@ -142,72 +164,66 @@ def _folder_ok(handle, share_key_str, tree, used_password, folder_password=None)
     return out
 
 async def open_mega(url):
-    """Open a MEGA link WITHOUT a password. Normal folders unlock instantly."""
     kind, handle, key_str = parse_mega_link(url)
     if kind == "file":
         return await _open_file_link(handle, key_str)
     key = b64d(key_str)
     async with httpx.AsyncClient(timeout=30) as client:
-        try:
-            data = await _api(client, [{"a": "f", "c": 1, "r": 1}], {"n": handle})
-        except MegaError:
-            data = await _api(client, [{"a": "f", "c": 1, "r": 1, "p": key_str}], {"n": handle})
-        tree = _try_tree(data.get("f", []), key)
+        data = await _api(client, [{"a": "f", "c": 1, "r": 1}], {"n": handle})
+        nodes = data.get("f", [])
+        tree = _try_tree(nodes, key)
         if tree:
-            return _folder_ok(handle, key_str, tree, False)       # <- no password asked
-        pad = data.get("pad")
-        if not pad:
-            try:
-                data = await _api(client, [{"a": "f", "c": 1, "r": 1, "p": key_str}], {"n": handle})
-                pad = data.get("pad")
-            except MegaError:
-                pad = None
-        if pad:
-            return {"status": "need_password", "kind": "folder",
-                    "url": url, "handle": handle, "pad": pad}
-        return {"status": "error",
-                "message": "MEGA rejected this link — the key looks wrong or the link is dead."}
-
-def _password_keys(password, pad_b64):
-    pw = password.encode("utf-8")
-    outs = []
-    try:
-        pad_bytes = b64d(pad_b64)
-        for dklen in (16, 32):
-            outs.append(hashlib.pbkdf2_hmac("sha512", pw, pad_bytes, 100_000, dklen=dklen))
-    except Exception:
-        pass
-    for dklen in (16, 32):
-        outs.append(hashlib.pbkdf2_hmac("sha512", pw, pad_b64.encode(), 100_000, dklen=dklen))
-    return outs
+            log.info("Folder %s opened with link key — %d file(s)",
+                     handle, sum(1 for n in tree if n.get("t") == 0))
+            return _folder_ok(handle, key_str, tree, False)
+        log.warning("Link key did not decrypt folder %s — asking for password. First node: %s",
+                    handle, json.dumps(nodes[0])[:400] if nodes else "none")
+        return {"status": "need_password", "kind": "folder", "url": url, "handle": handle}
 
 async def open_mega_with_password(url, password):
-    """Two-step unlock for password-protected folders."""
     kind, handle, key_str = parse_mega_link(url)
+    pw = password.encode("utf-8")
     async with httpx.AsyncClient(timeout=30) as client:
         data = await _api(client, [{"a": "f", "c": 1, "r": 1, "p": key_str}], {"n": handle})
         tree = _try_tree(data.get("f", []), b64d(key_str))
         if tree:
             return _folder_ok(handle, key_str, tree, False)
         pad = data.get("pad")
-        if not pad:
-            return {"status": "error", "message": "This folder doesn't use a password — send the link again."}
-        for pw_key in _password_keys(password, pad):
-            p_b64 = b64e(pw_key)
+        salts = []
+        if pad:
             try:
-                data2 = await _api(client, [{"a": "f", "c": 1, "r": 1, "p": p_b64}], {"n": handle})
-            except MegaError:
-                continue
-            cands = [pw_key]
-            for entry in (data2.get("ok") or []):
+                salts.append(b64d(pad))
+            except Exception:
+                pass
+            salts.append(pad.encode("utf-8"))
+        salts.append(key_str.encode("utf-8"))
+        try:
+            salts.append(b64d(key_str))
+        except Exception:
+            pass
+        for salt in salts:
+            for dklen in (16, 32):
+                pw_key = hashlib.pbkdf2_hmac("sha512", pw, salt, 100_000, dklen=dklen)
+                p_b64 = b64e(pw_key)
                 try:
-                    cands.append(aes_ecb_decrypt(b64d(entry["k"]), pw_key))
-                except Exception:
-                    pass
-            for cand in cands:
-                tree = _try_tree(data2.get("f", []), cand)
-                if tree:
-                    return _folder_ok(handle, p_b64, tree, True, password)
+                    data2 = await _api(client,
+                                       [{"a": "f", "c": 1, "r": 1, "p": p_b64}],
+                                       {"n": handle, "p": p_b64})
+                except MegaError as e:
+                    log.info("unlock attempt (dklen=%d) rejected: %s", dklen, e)
+                    continue
+                cands = [pw_key]
+                for entry in (data2.get("ok") or []):
+                    try:
+                        cands.append(aes_ecb_decrypt(b64d(entry["k"]), pw_key))
+                    except Exception:
+                        pass
+                for cand in cands:
+                    tree = _try_tree(data2.get("f", []), cand)
+                    if tree:
+                        log.info("Folder %s unlocked with password", handle)
+                        return _folder_ok(handle, p_b64, tree, True, password)
+        log.warning("Password unlock failed for folder %s", handle)
         return {"status": "error", "message": "Wrong password for this folder — try again."}
 
 async def _open_file_link(handle, key_str):
