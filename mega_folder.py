@@ -1,19 +1,18 @@
 """
-mega_folder.py — v8.0
+mega_folder.py — v8.1
 
 MEGA access for the Telegram bot. Works WITHOUT any MEGA account:
 it uses MEGA's public-folder API only.
 
-* Normal folder links (https://mega.nz/folder/HANDLE#KEY) open immediately.
-  The KEY in the link IS the root folder's key.
-* Child keys are decrypted step by step while walking the tree:
-    - file nodes:   key = encrypted_key XOR parent_folder_key
-    - folder nodes: key = AES-ECB-decrypt(encrypted_key, parent_folder_key)
-* Password-protected links: MEGA stores the real share key encrypted with a
-  key derived from the password (PBKDF2-HMAC-SHA512, 100000 iterations) and
-  puts the salt in the link. We detect those links, and every password guess
-  is validated by decrypting the folder name. A password is requested ONLY
-  for such links — never for normal ones.
+v8.1 — why normal folders were mis-flagged as "password-protected":
+The old code guessed ONE node as the folder root and required its name to
+decrypt with the link key; if that single guess failed, it demanded a
+password. Now every node is decrypted in a self-validating walk (a key only
+counts as recovered when that node's attributes decrypt into valid JSON),
+trying both known schemes (XOR for files, AES-ECB for folders) with both
+the parent's key and the link key. A password is requested ONLY when
+literally nothing can be decrypted. If a folder still fails, the raw node
+structure is dumped to the logs (search for "MEGA DEBUG").
 
 Used by bot.py:  open_link(), download_file(), public_file_link()
 """
@@ -155,7 +154,8 @@ def _parse_link(text):
 # ---------------------------------------------------------------------------
 
 def _decrypt_attrs(attr_b64, key):
-    """Decrypt a node's 'a' attribute. Returns the dict, or None."""
+    """Decrypt a node's 'a' attribute into a dict, or None.
+    Tries AES-CBC (zero IV, the MEGA standard) first, then ECB as fallback."""
     if not attr_b64 or not key or len(key) not in (16, 24, 32):
         return None
     try:
@@ -164,20 +164,26 @@ def _decrypt_attrs(attr_b64, key):
         return None
     if not data or len(data) % 16:
         return None
-    try:
-        plain = aes_cbc_decrypt(key, data)
-    except Exception:
-        return None
-    text = plain.decode("utf-8", "ignore")
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        obj = json.loads(text[start:end + 1])
-    except Exception:
-        return None
-    return obj if isinstance(obj, dict) else None
+    for mode in ("cbc", "ecb"):
+        try:
+            if mode == "cbc":
+                plain = aes_cbc_decrypt(key, data)
+            else:
+                plain = aes_ecb_decrypt(key, data)
+        except Exception:
+            continue
+        text = plain.decode("utf-8", "ignore")
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            continue
+        try:
+            obj = json.loads(text[start:end + 1])
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
 
 
 def _attr_name(attr_b64, key):
@@ -188,13 +194,14 @@ def _attr_name(attr_b64, key):
 
 
 def _file_aes_iv(stored):
-    """File content key/IV. 32-byte keys keep the 2nd half XORed."""
+    """Content key/IV from the stored file key.
+    32-byte keys: the second half is stored XORed with the AES key."""
+    aes_key = stored[:16]
     if len(stored) == 32:
-        aes_key = stored[:16]
         iv = _xor_same(stored[16:], stored[:16])
     else:
-        aes_key = stored[:16]
-        iv = bytes([stored[0], stored[2]]) * 8
+        # old 128-bit keys: IV = [k0, k2, k0, k2] as 32-bit words
+        iv = stored[0:4] + stored[8:12] + stored[0:4] + stored[8:12]
     return aes_key, iv
 
 
@@ -211,82 +218,30 @@ def _enc_candidates(k_field):
     return out
 
 
-def _recover_key(enc_list, parent_key, attr_b64):
-    """Try the known MEGA child-key schemes (XOR for files, AES-ECB for
-    folders) and keep the candidate whose attributes decrypt correctly."""
-    tried = []
+def _recover_key(enc_list, parent_keys, attr_b64):
+    """Try XOR and AES-ECB with every candidate parent key; a key only
+    counts as recovered when the node's attributes decrypt into valid JSON."""
     for enc in enc_list:
         if not enc or len(enc) % 16:
             continue
-        tried.append(xor_with_key(enc, parent_key))
-        try:
-            tried.append(aes_ecb_decrypt(parent_key, enc))
-        except Exception:
-            pass
-    for cand in tried:
-        if len(cand) >= 16 and _decrypt_attrs(attr_b64, cand[:16]) is not None:
-            return cand
+        for pk in parent_keys:
+            if not pk or len(pk) not in (16, 24, 32):
+                continue
+            candidates = [xor_with_key(enc, pk)]
+            try:
+                candidates.append(aes_ecb_decrypt(pk, enc))
+            except Exception:
+                pass
+            for cand in candidates:
+                if len(cand) >= 16 and _decrypt_attrs(attr_b64, cand[:16]) is not None:
+                    return cand
     return None
 
 
-def _find_root(nodes, handle):
-    handles = {n.get("h") for n in nodes}
-    for n in nodes:
-        if n.get("t") == 2:
-            return n
-    for n in nodes:
-        if n.get("h") == handle:
-            return n
-    for n in nodes:
-        if n.get("p") not in handles:
-            return n
-    return nodes[0]
-
-
-def _collect_files(nodes, root, root_key):
-    """Walk the whole tree, return every file found (subfolders included)."""
-    children = {}
-    for n in nodes:
-        if n is root:
-            continue
-        children.setdefault(n.get("p"), []).append(n)
-
-    files = []
-    skipped = 0
-    stack = [(root, root_key, "")]
-    while stack:
-        parent, pkey, prefix = stack.pop()
-        for n in children.get(parent.get("h"), ()):
-            t = n.get("t")
-            attr_b64 = n.get("a", "")
-            key = _recover_key(_enc_candidates(n.get("k", "")), pkey, attr_b64)
-            if key is None:
-                skipped += 1
-                continue
-            if t == 1:  # subfolder -> walk deeper
-                name = _attr_name(attr_b64, key) or "folder"
-                stack.append((n, key[:16], prefix + name + "/"))
-            elif t == 0:  # file
-                aes_key, iv = _file_aes_iv(key)
-                name = _attr_name(attr_b64, aes_key) or n.get("h", "file")
-                files.append({
-                    "handle": n.get("h"),
-                    "name": name,
-                    "path": prefix + name,
-                    "size": int(n.get("s") or 0),
-                    "aes_key": aes_key,
-                    "iv": iv,
-                    "key_stored": key,
-                })
-    if skipped:
-        log.warning("skipped %d node(s) that could not be decrypted", skipped)
-    return files
-
-
-def _password_root_key(key_parts, root_attr, password):
-    """Derive the real share key from the password (PBKDF2-HMAC-SHA512,
-    100000 iterations) trying the known link layouts. Every guess is
-    validated by decrypting the root folder's attributes."""
+def _password_seed_keys(key_parts, password):
+    """All plausible share-key candidates derived from the password
+    (PBKDF2-HMAC-SHA512, 100000 iterations; MEGA puts the salt in the link).
+    The walk itself validates which candidate is right."""
     decoded = []
     for part in key_parts:
         try:
@@ -300,10 +255,11 @@ def _password_root_key(key_parts, root_attr, password):
         if joined not in blobs:
             blobs.append(joined)
     pw = password.encode("utf-8")
+    seeds = []
     for blob in blobs:
         if len(blob) < 32:
             continue
-        offs = range(0, len(blob) - 15, 16)
+        offs = list(range(0, len(blob) - 15, 16))
         for salt_off in offs:
             salt = blob[salt_off:salt_off + 16]
             dk = hashlib.pbkdf2_hmac("sha512", pw, salt,
@@ -312,14 +268,128 @@ def _password_root_key(key_parts, root_attr, password):
                 if enc_off == salt_off:
                     continue
                 enc = blob[enc_off:enc_off + 16]
-                for aes_key in (dk[:16], dk):
-                    try:
-                        cand = aes_ecb_decrypt(aes_key, enc)
-                    except Exception:
-                        continue
-                    if _decrypt_attrs(root_attr, cand) is not None:
-                        return cand
-    return None
+                try:
+                    seeds.append(aes_ecb_decrypt(dk[:16], enc))
+                except Exception:
+                    pass
+                try:
+                    seeds.append(aes_ecb_decrypt(dk, enc))
+                except Exception:
+                    pass
+    return seeds
+
+
+def _try_unlock(nodes, seeds, handle):
+    """Self-validating walk: recover every node key we can, starting from
+    the seed keys. Returns {"name": ..., "files": [...]} or None when
+    nothing at all could be decrypted."""
+    if not seeds:
+        return None
+
+    by_h = {n.get("h"): n for n in nodes}
+    pending = [n for n in nodes if n.get("t") in (0, 1, 2)]
+    resolved = {}          # node handle -> key bytes (validated via attrs)
+    files = []
+
+    for _ in range(8):     # tree-depth guard
+        progress = False
+        remaining = []
+        for n in pending:
+            attrs = n.get("a") or ""
+            encs = _enc_candidates(n.get("k") or "")
+            key = None
+
+            # a) the node's key may BE one of the seed keys (the share root)
+            for sk in seeds:
+                if len(sk) >= 16 and _decrypt_attrs(attrs, sk[:16]) is not None:
+                    key = sk[:16]
+                    break
+
+            # b) decrypt the node's k with its parent's key and/or the seeds
+            if key is None:
+                parent_keys = []
+                pk = resolved.get(n.get("p"))
+                if pk is not None:
+                    parent_keys.append(pk)
+                parent_keys.extend(seeds)
+                key = _recover_key(encs, parent_keys, attrs)
+
+            if key is None:
+                remaining.append(n)
+                continue
+
+            resolved[n.get("h")] = key
+            if n.get("t") == 0:
+                aes_key, iv = _file_aes_iv(key)
+                name = _attr_name(attrs, aes_key) or n.get("h", "file")
+                files.append({
+                    "handle": n.get("h"),
+                    "name": name,
+                    "size": int(n.get("s") or 0),
+                    "aes_key": aes_key,
+                    "iv": iv,
+                    "key_stored": key,
+                })
+            progress = True
+
+        pending = remaining
+        if not progress or not pending:
+            break
+
+    if not resolved:
+        return None
+
+    # folder names (for nicer file paths) + the root folder name
+    folder_names = {}
+    for h, key in resolved.items():
+        n = by_h.get(h)
+        if n is not None and n.get("t") == 1:
+            nm = _attr_name(n.get("a") or "", key[:16])
+            if nm:
+                folder_names[h] = nm
+
+    root_name = None
+    for n in nodes:
+        if n.get("t") in (1, 2) and n.get("p") not in by_h:
+            k = resolved.get(n.get("h"))
+            if k is not None:
+                root_name = _attr_name(n.get("a") or "", k[:16]) or root_name
+            break
+
+    # attach subfolder paths to file names (cosmetic)
+    for f in files:
+        n = by_h.get(f["handle"])
+        parts = []
+        seen = set()
+        cur = n
+        while cur is not None:
+            p = cur.get("p")
+            if not p or p in seen or p not in folder_names:
+                break
+            seen.add(p)
+            parts.append(folder_names[p])
+            cur = by_h.get(p)
+        f["path"] = ("/".join(reversed(parts)) + "/" + f["name"]) if parts else f["name"]
+
+    if pending:
+        log.info("folder %s: %d node(s) could not be decrypted", handle, len(pending))
+
+    return {"name": root_name or ("folder_" + handle), "files": files}
+
+
+def _debug_dump(handle, raw, nodes):
+    """Dump the response structure to the logs so hard failures can be
+    diagnosed from the Render log text alone."""
+    try:
+        keys = list(raw.keys()) if isinstance(raw, dict) else str(type(raw))
+        log.info("MEGA DEBUG folder=%s response-keys=%s nodes=%d",
+                 handle, keys, len(nodes))
+        for n in nodes[:12]:
+            log.info("MEGA DEBUG node h=%s p=%s t=%s s=%s k=%r a=%r",
+                     n.get("h"), n.get("p"), n.get("t"), n.get("s"),
+                     (n.get("k") or "")[:40], (n.get("a") or "")[:24])
+    except Exception:
+        log.exception("MEGA DEBUG dump failed")
 
 
 # ---------------------------------------------------------------------------
@@ -344,28 +414,32 @@ async def open_link(text, password=None):
     nodes = raw.get("f") or []
     if not nodes:
         raise MegaError("Folder not found — is the link complete and still alive?")
-    root = _find_root(nodes, handle)
-    root_attr = root.get("a", "")
 
-    root_key = None
+    # 1) normal folder link: the key after '#' unlocks the folder directly
+    seeds = []
     try:
         plain = b64url_decode(key_parts[0])
+        if len(plain) in (16, 32):
+            seeds.append(plain)
     except Exception:
-        plain = b""
-    if len(plain) == 16 and _decrypt_attrs(root_attr, plain) is not None:
-        root_key = plain  # normal, non-protected folder link -> open instantly
-    elif password:
-        root_key = _password_root_key(key_parts, root_attr, password)
-        if root_key is None:
-            raise MegaWrongPassword("Wrong password — the folder stayed locked.")
-    else:
-        log.info("folder %s is password-protected", handle)
-        raise MegaPasswordRequired("This folder is password-protected.")
+        pass
 
-    files = _collect_files(nodes, root, root_key)
-    name = _attr_name(root_attr, root_key) or ("folder_" + handle)
-    return {"type": "folder", "handle": handle, "folder_handle": handle,
-            "name": name, "files": files}
+    info = _try_unlock(nodes, seeds, handle)
+    if info is not None:
+        return {"type": "folder", "handle": handle, "folder_handle": handle,
+                "name": info["name"], "files": info["files"]}
+
+    # 2) nothing decrypted -> really password-protected: derive keys
+    if password:
+        info = _try_unlock(nodes, _password_seed_keys(key_parts, password), handle)
+        if info is not None:
+            return {"type": "folder", "handle": handle, "folder_handle": handle,
+                    "name": info["name"], "files": info["files"]}
+        raise MegaWrongPassword("Wrong password — the folder stayed locked.")
+
+    log.info("folder %s: nothing decrypted with the link key", handle)
+    _debug_dump(handle, raw, nodes)
+    raise MegaPasswordRequired("This folder is password-protected.")
 
 
 async def _open_file_link(handle, key_b64):
@@ -394,11 +468,28 @@ async def _open_file_link(handle, key_b64):
 async def download_file(entry, folder_handle, dest_path):
     """Download one unlocked file and decrypt it on the fly into dest_path.
     (Chunk MACs are not verified — fine for this use case.)"""
-    raw = await _api({"a": "g", "p": entry["handle"]}, folder_handle=folder_handle)
-    url = raw.get("g")
+    attempts = [{"payload": {"a": "g", "p": entry["handle"]},
+                 "folder": folder_handle}]
+    if folder_handle:
+        attempts.append({"payload": {"a": "g", "p": entry["handle"],
+                                     "n": folder_handle},
+                         "folder": None})
+
+    url = None
+    total = 0
+    last_error = "MEGA gave no download URL"
+    for attempt in attempts:
+        try:
+            raw = await _api(attempt["payload"], folder_handle=attempt["folder"])
+        except MegaError as exc:
+            last_error = str(exc)
+            continue
+        url = raw.get("g")
+        total = int(raw.get("s") or entry.get("size") or 0)
+        if url:
+            break
     if not url:
-        raise MegaError("MEGA gave no download URL for %s" % entry.get("name"))
-    total = int(raw.get("s") or entry.get("size") or 0)
+        raise MegaError(last_error)
 
     cipher = AES.new(entry["aes_key"], AES.MODE_CBC, entry["iv"])
     timeout = httpx.Timeout(30.0, read=600.0)
