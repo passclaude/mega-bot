@@ -1,375 +1,273 @@
 """
-mega_folder.py — folder support for the Mega bot (v6 — full two-step unlock
-chain + every known key scheme, auto-detected and self-verifying).
+mega_folder.py — v7
+- Normal folders open INSTANTLY with the key in the link (no password asked).
+- Password is requested ONLY when MEGA marks the folder as protected (`pad` in response).
+- Protected folders: two-step unlock (get pad -> PBKDF2 key -> re-request).
+- Downloads files (including from subfolders) and decrypts them.
 """
 
 import base64
+import hashlib
 import json
-import logging
-import os
-import random
 import re
-import shutil
-import threading
-from pathlib import Path
+import time
 
-import requests
-from Crypto.Cipher import AES
+import aiohttp
 
-from mega import Mega
-from mega.errors import RequestError
-
-logger = logging.getLogger("mega-folder")
+try:
+    from Crypto.Cipher import AES            # pycryptodome
+    from Crypto.Util import Counter
+except ImportError:
+    from Cryptodome.Cipher import AES        # pycryptodomex
+    from Cryptodome.Util import Counter
 
 API_URL = "https://g.api.mega.co.nz/cs"
 
-FOLDER_LINK_RE = re.compile(
-    r"(?:mega(?:\.co)?\.nz|mega\.io)/(?:#F!|folder/)"
-    r"([A-Za-z0-9_-]{8})(?:!|#)([A-Za-z0-9_-]{8,64})",
-    re.IGNORECASE,
-)
+MEGA_ERRORS = {
+    -1: "MEGA internal error", -2: "bad request", -3: "busy, try again",
+    -4: "rate limited — wait a few minutes", -5: "download failed",
+    -6: "too many connections", -7: "invalid payload", -8: "blocked/removed",
+    -9: "not found — link may be deleted", -11: "over quota",
+    -12: "temporarily unavailable", -13: "timed out", -14: "bad key / wrong password",
+}
 
+class MegaError(Exception):
+    def __init__(self, code_or_msg):
+        if isinstance(code_or_msg, int):
+            msg = MEGA_ERRORS.get(code_or_msg, f"MEGA API error {code_or_msg}")
+            self.code = code_or_msg
+        else:
+            msg = str(code_or_msg)
+            self.code = None
+        super().__init__(msg)
 
-class MegaFolderError(Exception):
-    """Base class for folder problems."""
+# ---------- base64url ----------
+def b64d(s):
+    if isinstance(s, str):
+        s = s.encode()
+    s = s.replace(b"-", b"+").replace(b"_", b"/")
+    return base64.b64decode(s + b"=" * (-len(s) % 4))
 
+def b64e(b):
+    return base64.b64encode(b).decode().replace("+", "-").replace("/", "_").rstrip("=")
 
-class MegaFolderBadKey(MegaFolderError):
-    """The share key is missing or wrong."""
+# ---------- AES ----------
+def aes_ecb_decrypt(data, key):
+    return AES.new(key, AES.MODE_ECB).decrypt(data)
 
+def aes_cbc_decrypt(data, key, iv=b"\0" * 16):
+    return AES.new(key, AES.MODE_CBC, iv).decrypt(data)
 
-class MegaFolderMissing(MegaFolderError):
-    """Mega says the folder does not exist / was removed."""
+def unmerge_file_key(k):
+    # MEGA stores 32-byte file keys as (first_half XOR second_half) || second_half
+    a, b = k[:16], k[16:32]
+    return bytes(x ^ y for x, y in zip(a, b)) + b
 
-
-class MegaFolderTooBig(MegaFolderError):
-    """Folder exceeds our safety limits."""
-
-
-class MegaFolderDebugError(MegaFolderError):
-    """Carries raw diagnostic data for the developer."""
-
-
-class MegaFolderDebugBadKey(MegaFolderBadKey, MegaFolderDebugError):
-    """Bad key + raw diagnostic data."""
-
-
-def _b64url_decode(text):
-    text = text.replace("-", "+").replace("_", "/")
-    text += "=" * (-len(text) % 4)
-    return base64.b64decode(text)
-
-
-def _b64url_encode(raw):
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _xor_halves(raw):
-    return bytes(a ^ b for a, b in zip(raw[:16], raw[16:]))
-
-
-def _folder_share_key(key_b64):
-    raw = _b64url_decode(key_b64)
-    return _xor_halves(raw) if len(raw) == 32 else raw
-
-
-def _safe_filename(name):
-    name = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
-    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name)
-    return name
-
-
-_thread_context = threading.local()
-_original_post = requests.post
-
-
-def _posting(url, *args, **kwargs):
-    folder_id = getattr(_thread_context, "folder_id", None)
-    if folder_id and "api.mega.co.nz" in str(url) and "n=" not in str(url):
-        url = str(url) + ("&" if "?" in str(url) else "?") + f"n={folder_id}"
-    return _original_post(url, *args, **kwargs)
-
-
-requests.post = _posting
-
-
-class _folder_context:
-    def __init__(self, folder_id):
-        self.folder_id = folder_id
-
-    def __enter__(self):
-        _thread_context.folder_id = self.folder_id
-        return self
-
-    def __exit__(self, *exc_info):
-        _thread_context.folder_id = None
-        return False
-
-
-def _mega_error(code):
-    if code == -9:
-        return MegaFolderMissing("Mega says this folder does not exist (deleted, or link is incomplete).")
-    if code == -11:
-        return MegaFolderMissing("Mega refused access to this folder (it was removed or blocked).")
-    if code in (-3, -4):
-        return MegaFolderError("Mega is limiting us right now — please try again in a minute.")
-    return MegaFolderError(f"Mega returned error code {code}.")
-
-
-def _unlock_node_key(k_field, unlock_key, scheme):
-    """Step 1 of the chain: unlock a node's hidden key using the given key
-    (the share key from the URL). Returns the raw node key (16 or 32 bytes)."""
-    chosen = None
-    for pair in k_field.split(","):
-        if ":" in pair:
-            chosen = pair.split(":", 1)[1]
-            break
-    if chosen is None:
+def decrypt_attr(attr_b64, key16):
+    """Decrypt a node's `a` attribute -> its name (or None)."""
+    if not attr_b64:
         return None
     try:
-        enc = _b64url_decode(chosen)
+        plain = aes_cbc_decrypt(b64d(attr_b64), key16).rstrip(b"\x00")
+        arr = json.loads(plain.decode("utf-8", "ignore"))
+        if isinstance(arr, list) and arr:
+            return str(arr[0])
     except Exception:
-        return None
-    if len(enc) % 16 != 0 or len(enc) < 16:
-        return None
-    try:
-        if scheme == "ecb":
-            return AES.new(unlock_key, AES.MODE_ECB).decrypt(enc)
-        rep = (unlock_key * ((len(enc) // len(unlock_key)) + 1))[:len(enc)]
-        return bytes(a ^ b for a, b in zip(enc, rep))
-    except Exception:
-        return None
-
-
-def _aes_key_candidates(node_key):
-    """Step 2: from the raw node key, yield every possible 16-byte AES key,
-    each paired with the link key that makes mega.py derive the same key."""
-    if len(node_key) == 16:
-        yield node_key, _b64url_encode(node_key)
-    elif len(node_key) == 32:
-        yield _xor_halves(node_key), _b64url_encode(node_key)
-        yield node_key[:16], _b64url_encode(node_key[:16])
-
-
-def _decode_node_name(node, unlock_key, scheme, extra_attr_keys=()):
-    """Steps 1+2+3: unlock the key, derive the AES key, decrypt the name.
-    Returns (name, link_key_b64) or None."""
-    node_key = _unlock_node_key(node.get("k", ""), unlock_key, scheme)
-    if node_key is None:
-        return None
-    for key16, link_key in _aes_key_candidates(node_key):
-        name = _decrypt_attributes(node.get("a", ""), key16,
-                                   extra_keys=extra_keys)
-        if name:
-            return name, link_key
+        pass
     return None
 
+# ---------- link parsing ----------
+_LINK_RE = re.compile(
+    r"mega\.(?:nz|io)/(?:(folder|file)/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)"
+    r"|#(F|)!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+))")
 
-def _decrypt_attributes(at_b64, key16, extra_keys=()):
-    keys = [key16] + list(extra_keys)
-    try:
-        at = _b64url_decode(at_b64)
-    except Exception:
-        return None
-    if len(at) < 32 or len(at) % 16 != 0:
-        return None
-    for key in keys:
-        for mode in ("ecb", "cbc"):
+def parse_mega_link(url):
+    """-> (kind, handle, key_str); kind = 'folder' or 'file'"""
+    url = (url or "").strip()
+    m = _LINK_RE.search(url)
+    if not m:
+        raise MegaError("That doesn't look like a MEGA link — send the full link (it must contain #).")
+    if m.group(1):
+        return m.group(1), m.group(2), m.group(3)
+    return ("folder" if m.group(4) == "F" else "file"), m.group(5), m.group(6)
+
+# ---------- low-level API ----------
+_seq = [int(time.time() * 1000) % 1000000]
+def _seq_next():
+    _seq[0] += 1
+    return _seq[0]
+
+async def _api(session, body, extra_params=None):
+    params = {"id": str(_seq_next())}
+    if extra_params:
+        params.update(extra_params)
+    async with session.post(API_URL, json=body, params=params) as r:
+        resp = await r.json(content_type=None)
+    if isinstance(resp, int):
+        raise MegaError(resp)
+    if not isinstance(resp, list) or not resp:
+        raise MegaError("unexpected MEGA response")
+    res = resp[0]
+    if isinstance(res, int):
+        raise MegaError(res)
+    return res
+
+# ---------- tree decryption ----------
+def _try_tree(nodes, share_key):
+    """Try to decrypt the whole node list with share_key.
+    Returns nodes with _name/_key, or None if the key is wrong."""
+    keys, result, remaining = {}, [], list(nodes)
+    for _ in range(4):                       # parents come first; retries for safety
+        progressed = False
+        still = []
+        for node in remaining:
+            k = node.get("k")
+            if not isinstance(k, str) or ":" not in k or not node.get("h"):
+                continue
+            prefix, enc_b64 = k.split(":", 1)
             try:
-                if mode == "ecb":
-                    plain = AES.new(key, AES.MODE_ECB).decrypt(at)
-                else:
-                    plain = AES.new(key, AES.MODE_CBC, key).decrypt(at)
-                plain = plain[:-16]
-                pad = plain[-1]
-                if 0 < pad < 16:
-                    plain = plain[:-pad]
-                plain = plain.rstrip(b"\x00").strip()
-                data = json.loads(plain.decode("utf-8", "replace"))
-                name = data.get("n")
-                if isinstance(name, str) and name:
-                    return name
+                enc = b64d(enc_b64)
             except Exception:
                 continue
-    return None
-
-
-def _list_folder(folder_id, key_b64):
-    share_key_raw = _folder_share_key(key_b64)
-    share_key16 = share_key_raw[:16]
-    variants = [
-        ("A (n=url + p=body)", {"a": "f", "c": 1, "r": 1, "p": folder_id}),
-        ("B (n=url only)",     {"a": "f", "c": 1, "r": 1}),
-    ]
-    nodes = None
-    bodies = []
-    for label, payload in variants:
-        try:
-            with _folder_context(folder_id):
-                response = requests.post(
-                    f"{API_URL}?id={random.randint(10**6, 10**9)}",
-                    data=json.dumps([payload]),
-                    timeout=(30, 60),
-                )
-            logger.info("Folder listing %s -> HTTP %s | body: %s",
-                        label, response.status_code, response.text[:400])
-            bodies.append(f"{label}: {response.text[:400]}")
-            result = response.json()[0]
-            if isinstance(result, int):
-                logger.info("Folder listing %s -> Mega error code: %s", label, result)
+            dec = aes_ecb_decrypt(enc, keys.get(prefix, share_key))
+            if len(dec) == 32:
+                dec = unmerge_file_key(dec)          # files: unpack XOR format first
+            name = decrypt_attr(node.get("a"), dec[:16])
+            if name is None:
+                still.append(node)
                 continue
-            nodes = result.get("f") or []
-            logger.info("Folder listing %s -> %d nodes returned", label, len(nodes))
-            if nodes:
-                break
-        except Exception as exc:
-            logger.info("Folder listing %s -> failed: %r", label, exc)
-            bodies.append(f"{label}: FAILED {exc!r}")
-    if not nodes:
-        raise MegaFolderDebugError(
-            "Could not read the folder's file list from Mega. Raw answers: "
-            + " | ".join(bodies))
-    file_nodes = [n for n in nodes if n.get("t") == 0]
-    if not file_nodes:
-        raise MegaFolderDebugError(
-            f"Listing worked but the folder has NO file nodes inside it "
-            f"({len(nodes)} nodes — all subfolders, no files). "
-            f"Raw body: {bodies[0] if bodies else ''}")
+            keys[node["h"]] = dec
+            n = dict(node)
+            n["_name"], n["_key"] = name, dec
+            result.append(n)
+            progressed = True
+        remaining = still
+        if not remaining or not progressed:
+            break
+    return result if result else None
 
-    # STEP A — find the working scheme using the ROOT folder node (its name
-    # is doubly locked: share key -> root's own key -> name):
-    scheme = None
-    root_own_key = None
-    root_node = next((n for n in nodes if n.get("t") == 1), None)
-    if root_node:
-        for scheme_try in ("xor", "ecb"):
-            node_key = _unlock_node_key(root_node.get("k", ""), share_key16, scheme_try)
-            if node_key is None:
-                continue
-            for key16, _lk in _aes_key_candidates(node_key):
-                root_name = _decrypt_attributes(root_node.get("a", ""), key16,
-                                                extra_keys=(node_key,))
-                if root_name:
-                    scheme = scheme_try
-                    root_own_key = node_key
-                    logger.info("🎉 Root folder decoded with '%s' scheme: name = %r",
-                                scheme, root_name)
-                    break
-            if scheme:
-                break
-    if scheme is None:
-        logger.info("Root could not be decoded with any scheme — "
-                    "trying every scheme on the files directly anyway.")
+def _folder_ok(handle, share_key_str, tree, used_password, folder_password=None):
+    files = []
+    for n in tree:
+        if n.get("t") == 0 and n.get("_name"):
+            files.append({"h": n["h"], "name": n["_name"],
+                          "size": int(n.get("s", 0)), "key": n["_key"]})
+    files.sort(key=lambda f: f["name"].lower())
+    out = {"status": "ok", "kind": "folder", "handle": handle,
+           "share_key": share_key_str, "used_password": used_password, "files": files}
+    if folder_password:
+        out["folder_password"] = folder_password
+    return out
 
-    # STEP B — decode every file node (trying every scheme and both unlock keys):
-    unlock_keys = [share_key16]
-    if root_own_key:
-        unlock_keys.append(root_own_key)
-    prepared, decoded = [], 0
-    for node in file_nodes:
-        done = False
-        for unlock in unlock_keys:
-            for scheme_try in ("xor", "ecb"):
-                if scheme is not None and scheme_try != scheme:
-                    continue    # once we know the winning scheme, stick to it
-                node_key = _unlock_node_key(node.get("k", ""), unlock, scheme_try)
-                if node_key is None:
-                    continue
-                for key16, link_key in _aes_key_candidates(node_key):
-                    name = _decrypt_attributes(node.get("a", ""), key16,
-                                               extra_keys=(share_key16,))
-                    if name:
-                        decoded += 1
-                        prepared.append({
-                            "handle": node["h"],
-                            "link_key": link_key,
-                            "name": name,
-                            "size": int(node.get("s", 0) or 0),
-                        })
-                        done = True
-                        break
-                if done:
-                    break
-            if done:
-                break
-        if not done:
-            logger.info("File node %s could not be decoded with any scheme.", node.get("h"))
-    if decoded > 0:
-        logger.info("🎉 Folder key scheme cracked — %d/%d files decoded.",
-                    decoded, len(file_nodes))
-        return prepared
-    logger.info("No node could be decoded. First node raw data: %s",
-                json.dumps(file_nodes[0])[:600])
-    raise MegaFolderDebugBadKey(
-        "Could not decode any file names with this key. "
-        f"Root name decoded: {root_name!r} | Files: {len(file_nodes)}. "
-        "First node raw data: " + json.dumps(file_nodes[0])[:600])
-
-
-def _new_client():
-    mega = Mega()
-    email = os.getenv("MEGA_EMAIL") or None
-    password = os.getenv("MEGA_PASSWORD") or None
-    if email and password:
-        return mega.login(email, password)
-    return mega.login()
-
-
-def download_folder_sync(folder_id, key_b64, dest_dir, max_files=100, max_total_mb=1500):
-    if not key_b64:
-        raise MegaFolderBadKey("This folder link has no key (the part after #).")
-    folder_id, key_b64 = folder_id.strip(), key_b64.strip()
-    dest = Path(dest_dir)
-    dest.mkdir(parents=True, exist_ok=True)
-
-    files = _list_folder(folder_id, key_b64)
-    if len(files) > max_files:
-        raise MegaFolderTooBig(f"folder contains {len(files)} files (limit: {max_files})")
-    total_mb = sum(f["size"] for f in files) / 1048576
-    if total_mb > max_total_mb:
-        raise MegaFolderTooBig(f"folder holds {total_mb:.0f} MB in total (limit: {max_total_mb} MB)")
-    logger.info("Folder %s: %d file(s), %.1f MB total — starting downloads…",
-                folder_id, len(files), total_mb)
-
-    client = _new_client()
-    paths, notes = [], []
-    seen = set()
-    for index, info in enumerate(files, start=1):
-        raw_name = _safe_filename(info["name"]) or f"mega_file_{info['handle']}"
-        base, ext = os.path.splitext(raw_name)
-        final_name, bump = raw_name, 1
-        while final_name.lower() in seen:
-            final_name = f"{base}_{bump}{ext}"
-            bump += 1
-        seen.add(final_name.lower())
-
-        link = f"https://mega.nz/#!{info['handle']}!{info['link_key']}"
-        staging = dest / f"_part_{index:03d}"
-        staging.mkdir(parents=True, exist_ok=True)
+# ---------- public API ----------
+async def open_mega(url):
+    """Open a MEGA link WITHOUT a password (normal folders unlock instantly)."""
+    kind, handle, key_str = parse_mega_link(url)
+    if kind == "file":
+        return await _open_file_link(handle, key_str)
+    key = b64d(key_str)
+    async with aiohttp.ClientSession() as s:
         try:
-            logger.info("[%d/%d] Folder: downloading %s (%.1f MB)…",
-                        index, len(files), final_name, info["size"] / 1048576)
-            with _folder_context(folder_id):
+            data = await _api(s, [{"a": "f", "c": 1, "r": 1}], {"n": handle})
+        except MegaError:
+            data = await _api(s, [{"a": "f", "c": 1, "r": 1, "p": key_str}], {"n": handle})
+        tree = _try_tree(data.get("f", []), key)
+        if tree:
+            return _folder_ok(handle, key_str, tree, False)      # <- no password asked
+        pad = data.get("pad")
+        if not pad:                                              # ask server for the password data
+            try:
+                data = await _api(s, [{"a": "f", "c": 1, "r": 1, "p": key_str}], {"n": handle})
+                pad = data.get("pad")
+            except MegaError:
+                pad = None
+        if pad:
+            return {"status": "need_password", "kind": "folder",
+                    "url": url, "handle": handle, "pad": pad}
+        return {"status": "error",
+                "message": "MEGA rejected this link — the key looks wrong or the link is dead."}
+
+def _password_keys(password, pad_b64):
+    pw = password.encode("utf-8")
+    outs = []
+    try:
+        pad_bytes = b64d(pad_b64)
+        for dklen in (16, 32):
+            outs.append(hashlib.pbkdf2_hmac("sha512", pw, pad_bytes, 100_000, dklen=dklen))
+    except Exception:
+        pass
+    for dklen in (16, 32):   # also try the raw string as salt
+        outs.append(hashlib.pbkdf2_hmac("sha512", pw, pad_b64.encode(), 100_000, dklen=dklen))
+    return outs
+
+async def open_mega_with_password(url, password):
+    """Two-step unlock for password-protected folders."""
+    kind, handle, key_str = parse_mega_link(url)
+    async with aiohttp.ClientSession() as s:
+        data = await _api(s, [{"a": "f", "c": 1, "r": 1, "p": key_str}], {"n": handle})
+        tree = _try_tree(data.get("f", []), b64d(key_str))
+        if tree:                       # wasn't actually protected
+            return _folder_ok(handle, key_str, tree, False)
+        pad = data.get("pad")
+        if not pad:
+            return {"status": "error", "message": "This folder doesn't use a password — send the link again."}
+        for pw_key in _password_keys(password, pad):
+            p_b64 = b64e(pw_key)
+            try:
+                data2 = await _api(s, [{"a": "f", "c": 1, "r": 1, "p": p_b64}], {"n": handle})
+            except MegaError:
+                continue
+            cands = [pw_key]
+            for entry in (data2.get("ok") or []):     # server may return wrapped share keys
                 try:
-                    client.download_url(link, dest_path=str(staging), progress=False)
-                except RequestError:
-                    client.download_url(link, dest_path=str(staging), progress=False)
-            downloaded = [p for p in staging.iterdir() if p.is_file()]
-            if not downloaded:
-                raise RuntimeError("download produced no file")
-            final_path = dest / final_name
-            if final_path.exists():
-                final_path.unlink()
-            downloaded[0].rename(final_path)
-            if final_path.stat().st_size <= 0:
-                raise RuntimeError("empty download")
-            paths.append(final_path)
-        except Exception as exc:
-            logger.warning("Folder file %s failed: %s", final_name, exc)
-            notes.append(f"⚠️ Could not download {final_name}: {exc}")
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+                    cands.append(aes_ecb_decrypt(b64d(entry["k"]), pw_key))
+                except Exception:
+                    pass
+            for cand in cands:
+                tree = _try_tree(data2.get("f", []), cand)
+                if tree:
+                    return _folder_ok(handle, p_b64, tree, True, password)
+        return {"status": "error", "message": "Wrong password for this folder — try again."}
 
-    if not paths:
-        raise MegaFolderError("None of the folder's files could be downloaded.")
-    return paths, notes
+async def _open_file_link(handle, key_str):
+    key = unmerge_file_key(b64d(key_str))
+    async with aiohttp.ClientSession() as s:
+        data = await _api(s, [{"a": "g", "p": handle}])
+    if "g" not in data:
+        raise MegaError("MEGA did not return a download URL")
+    name = decrypt_attr(data.get("at"), key[:16]) or "mega_file"
+    return {"status": "ok", "kind": "file", "handle": handle,
+            "files": [{"h": handle, "name": name, "size": int(data.get("s", 0)),
+                       "key": key, "url": data["g"]}]}
+
+async def download_file(entry, folder_handle=None, p_param=None, dest_path, progress_cb=None):
+    """Download + decrypt one file. entry needs 'h', 'key' (and optional 'url')."""
+    key = entry["key"]
+    async with aiohttp.ClientSession() as s:
+        if entry.get("url"):
+            url, total = entry["url"], entry.get("size", 0)
+        else:
+            if folder_handle:
+                q = {"n": folder_handle}
+                if p_param:
+                    q["p"] = p_param
+                data = await _api(s, [{"a": "g", "n": entry["h"]}], q)
+            else:
+                data = await _api(s, [{"a": "g", "p": entry["h"]}])
+            if "g" not in data:
+                raise MegaError(data if isinstance(data, int) else "no download URL")
+            url, total = data["g"], int(data.get("s", 0))
+        ctr = Counter.new(128, initial_value=int.from_bytes(key[16:24], "big") << 64)
+        cipher = AES.new(key[:16], AES.MODE_CTR, counter=ctr)
+        done, last = 0, [0.0]
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300)
+        async with s.get(url, timeout=timeout) as r:
+            r.raise_for_status()
+            with open(dest_path, "wb") as f:
+                async for chunk in r.content.iter_chunked(1024 * 1024):
+                    f.write(cipher.decrypt(chunk))
+                    done += len(chunk)
+                    if progress_cb and time.time() - last[0] > 5:
+                        last[0] = time.time()
+                        progress_cb(done, total)
+    return total
