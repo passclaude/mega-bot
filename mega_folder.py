@@ -1,13 +1,11 @@
 """
-mega_folder.py — v8.8
+mega_folder.py — v8.9
 
 MEGA access for the Telegram bot.
 
-v8.8: /debug now reports the bot's egress IP and country — MEGA
-region-locks some folders (the API returns the tree WITHOUT file keys
-for blocked regions), so we need to know where the bot's requests
-come from. Everything else unchanged from v8.7 (password-protected
-'pad' link support).
+v8.9: /debug now tests 5 different versions of the folder request (like
+mega.nz's own web client sends them) and reports which version returns
+keys that actually decrypt. Everything else unchanged from v8.8.
 """
 
 import base64
@@ -779,7 +777,16 @@ async def debug_link(text):
     else:
         lines.append("extra link parts after the key: NONE")
 
-    # WHERE do the bot's MEGA requests come from? (geo-restriction check)
+    link_key = None
+    if key_parts:
+        try:
+            plain = b64url_decode(key_parts[0])
+            if len(plain) in (16, 32):
+                link_key = plain
+        except Exception:
+            pass
+
+    # where do the bot's MEGA requests come from? (geo check)
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             r = await client.get("https://ipinfo.io/json")
@@ -790,54 +797,42 @@ async def debug_link(text):
     except Exception as exc:
         lines.append("bot egress IP check failed: %s" % exc)
 
-    raw = await _api({"a": "f", "c": 1, "r": 1}, folder_handle=handle)
-    nodes = raw.get("f") or []
-    lines.append("%d node(s)" % len(nodes))
-    if isinstance(raw, dict):
-        lines.append("response keys: %s" % list(raw.keys()))
-        for extra in ("pad", "cr", "k", "s", "sk", "ok", "st", "noc"):
-            if raw.get(extra) is not None:
-                lines.append("%s = %.400s" % (extra, str(raw.get(extra))))
-    else:
-        lines.append("unexpected response type: %s" % type(raw).__name__)
-    for n in nodes[:6]:
-        lines.append("h=%s p=%s t=%s s=%s" % (n.get("h"), n.get("p"), n.get("t"), n.get("s")))
-        lines.append("  k=%.180s" % (n.get("k") or "(none)"))
-        lines.append("  a=%.60s" % (n.get("a") or "(none)"))
-    if len(nodes) > 6:
-        lines.append("… %d more node(s) not shown" % (len(nodes) - 6))
-
-    seeds = []
-    link_key = None
-    if key_parts:
+    # REQUEST VARIANT TEST — try the folder request in several variations
+    # (the ways mega.nz's own web client might send it) and see which one
+    # (if any) returns keys that actually decrypt
+    seq = 5000
+    variants = [
+        ("A: normal request", {"a": "f", "c": 1, "r": 1}, ""),
+        ("B: with v:3", {"a": "f", "c": 1, "r": 1, "v": 3}, ""),
+        ("C: without r:1", {"a": "f", "c": 1}, ""),
+        ("D: key inside request", {"a": "f", "c": 1, "r": 1, "k": key_parts[0]}, ""),
+        ("E: key in URL", {"a": "f", "c": 1, "r": 1}, "&k=" + key_parts[0]),
+    ]
+    for name, payload, url_extra in variants:
         try:
-            plain = b64url_decode(key_parts[0])
-            if len(plain) in (16, 32):
-                seeds.append(plain)
-                link_key = plain
-        except Exception:
-            pass
-    pad_segment = None
-    for extra in key_parts[1:]:
-        if not extra.startswith("!") and pad_segment is None:
-            pad_segment = extra
-    if pad_segment:
-        try:
-            pad_b = b64url_decode(pad_segment)
-            info = _try_unlock_with_pad(pad_b, link_key, "", nodes, handle, raw=raw)
+            seq += 1
+            url = "%s?id=%d&n=%s%s" % (API_URL, seq, handle, url_extra)
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(url, json=[payload])
+                data = resp.json()
+            raw = data[0] if isinstance(data, list) and data else {}
+            if isinstance(raw, int):
+                lines.append("%s → MEGA error: %s" % (name, MEGA_ERRORS.get(raw, raw)))
+                continue
+            nodes = raw.get("f") or []
+            info = _try_unlock(nodes, [link_key] if link_key else [], handle, raw=raw)
             if info is None:
-                lines.append("pad unlock attempt (no password): FAILED")
+                lines.append("%s → %d nodes, NOTHING decrypted" % (name, len(nodes)))
             else:
-                lines.append("pad unlock attempt (no password): %d file(s), %d locked"
-                             % (len(info["files"]), info["locked"]))
+                lines.append("%s → %d nodes, %d file(s) DECRYPTED, %d locked  ★★"
+                             % (name, len(nodes), len(info["files"]), info["locked"]))
+            for extra in ("pad", "st", "noc"):
+                if isinstance(raw, dict) and raw.get(extra) is not None:
+                    lines.append("   %s = %.120s" % (extra, str(raw.get(extra))))
         except Exception as exc:
-            lines.append("pad unlock attempt error: %s" % exc)
-    info = _try_unlock(nodes, seeds, handle, raw=raw)
-    if info is None:
-        lines.append("unlock attempt: NOTHING decrypted")
-    else:
-        lines.append("unlock attempt: %d file(s) decrypted, %d item(s) still locked"
-                     % (len(info["files"]), info["locked"]))
+            lines.append("%s → request failed: %s" % (name, exc))
+
+    lines.append("(★★ marks the request version that works — the bot will use it)")
     return "\n".join(lines)
 
 
