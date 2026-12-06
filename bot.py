@@ -95,6 +95,23 @@ async def cmd_cancel(update: Update, context):
 
 
 async def handle_message(update: Update, context):
+  async def cmd_debug(update: Update, context):
+    """Dumps the raw MEGA response for a folder link into the chat."""
+    parts = (update.message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await update.message.reply_text("Usage: /debug <mega folder link>")
+        return
+    try:
+        report = await mega_folder.debug_link(parts[1].strip())
+    except MegaError as exc:
+        await update.message.reply_text("❌ %s" % exc)
+        return
+    except Exception as exc:
+        log.exception("debug failed")
+        await update.message.reply_text("❌ debug failed: %s" % exc)
+        return
+    for i in range(0, len(report), 3800):
+        await update.message.reply_text(report[i:i + 3800])
     chat_id = update.effective_chat.id
     text = (update.message.text or "").strip()
     if not text:
@@ -280,6 +297,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("debug", cmd_debug))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(on_error)
     log.info("Bot starting (long polling). Health server on port %d.", PORT)
