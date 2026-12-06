@@ -1,14 +1,14 @@
 """
-bot.py — MEGA Telegram bot (v8.2) — use together with mega_folder.py v8.3
+bot.py — MEGA Telegram bot (v8.5) — use together with mega_folder.py v8.5
 
 * Send a MEGA folder link -> opens it IMMEDIATELY (no password questions for
   normal folders) and downloads every file inside, subfolders included.
 * ONLY really password-protected folders trigger a password prompt.
 * Files larger than Telegram's 50 MB bot limit are sent as a mega.nz link.
 * /cancel stops the current job or the password prompt.
-* v8.2: message-spam fix — one summary message instead of one message per
-  file, throttled progress edits (stops Telegram flood-control from
-  throttling the bot), and a proper error handler.
+* /debug <link> prints the raw MEGA response structure into the chat
+  (used to diagnose folders whose files stay locked).
+* Health server answers GET, HEAD and POST (so UptimeRobot shows "Up").
 """
 
 import logging
@@ -48,11 +48,21 @@ cancel_flags = set()    # chat_ids that requested cancel
 
 
 class _Health(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _reply(self, with_body=True):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"MEGA bot is running")
+        if with_body:
+            self.wfile.write(b"MEGA bot is running")
+
+    def do_GET(self):
+        self._reply()
+
+    def do_HEAD(self):
+        self._reply(with_body=False)
+
+    def do_POST(self):
+        self._reply(with_body=False)
 
     def log_message(self, *args):
         pass
@@ -75,7 +85,8 @@ HELP_TEXT = (
     "• If (and only if) the folder is really password-protected,\n"
     "  I ask for the password.\n"
     "• Files over 50 MB are sent as a mega.nz link instead\n"
-    "  (that is Telegram's limit for bots).\n\n"
+    "  (that is Telegram's limit for bots).\n"
+    "• /debug <link> — show the raw MEGA response (for diagnosis).\n\n"
     "Commands:\n/start — this help\n/cancel — stop the current job"
 )
 
@@ -92,6 +103,7 @@ async def cmd_cancel(update: Update, context):
         await update.message.reply_text("Stopping the current download…")
     else:
         await update.message.reply_text("Nothing to cancel.")
+
 
 async def cmd_debug(update: Update, context):
     """Dumps the raw MEGA response for a folder link into the chat."""
@@ -110,24 +122,9 @@ async def cmd_debug(update: Update, context):
         return
     for i in range(0, len(report), 3800):
         await update.message.reply_text(report[i:i + 3800])
+
+
 async def handle_message(update: Update, context):
-  async def cmd_debug(update: Update, context):
-    """Dumps the raw MEGA response for a folder link into the chat."""
-    parts = (update.message.text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        await update.message.reply_text("Usage: /debug <mega folder link>")
-        return
-    try:
-        report = await mega_folder.debug_link(parts[1].strip())
-    except MegaError as exc:
-        await update.message.reply_text("❌ %s" % exc)
-        return
-    except Exception as exc:
-        log.exception("debug failed")
-        await update.message.reply_text("❌ debug failed: %s" % exc)
-        return
-    for i in range(0, len(report), 3800):
-        await update.message.reply_text(report[i:i + 3800])
     chat_id = update.effective_chat.id
     text = (update.message.text or "").strip()
     if not text:
@@ -290,6 +287,8 @@ async def _download_and_send(update: Update, context, status, info):
                 except TelegramError:
                     pass
 
+        log.info("job chat=%s folder=%r sent=%d link=%d failed=%d",
+                 chat_id, info.get("name"), sent, sent_link, failed)
         await update.message.reply_text(
             "✅ Finished %s — sent: %d, sent as link: %d, failed: %d" %
             (info.get("name") or "folder", sent, sent_link, failed)
