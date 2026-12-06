@@ -1,16 +1,20 @@
 """
-bot.py — MEGA Telegram bot (v8.0) — use together with mega_folder.py v8.0
+bot.py — MEGA Telegram bot (v8.2) — use together with mega_folder.py v8.3
 
 * Send a MEGA folder link -> opens it IMMEDIATELY (no password questions for
   normal folders) and downloads every file inside, subfolders included.
 * ONLY really password-protected folders trigger a password prompt.
 * Files larger than Telegram's 50 MB bot limit are sent as a mega.nz link.
 * /cancel stops the current job or the password prompt.
+* v8.2: message-spam fix — one summary message instead of one message per
+  file, throttled progress edits (stops Telegram flood-control from
+  throttling the bot), and a proper error handler.
 """
 
 import logging
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from dotenv import load_dotenv
@@ -29,6 +33,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 PORT = int(os.environ.get("PORT", "10000"))
 MAX_SEND = 49 * 1024 * 1024          # Telegram bots can upload max 50 MB
 TMP_DIR = os.environ.get("TMP_DIR", "/tmp")
+EDIT_EVERY = 4.0                     # seconds between progress-message edits
 
 logging.basicConfig(
     level=logging.INFO,
@@ -173,6 +178,8 @@ async def _download_and_send(update: Update, context, status, info):
     folder_handle = info.get("folder_handle")
     total_mb = sum(f.get("size") or 0 for f in files) / 1048576.0
     sent = sent_link = failed = 0
+    problems = []          # collected and sent as ONE message at the end
+    last_edit = 0.0
     try:
         try:
             await status.edit_text(
@@ -189,14 +196,6 @@ async def _download_and_send(update: Update, context, status, info):
                 return
 
             label = f.get("path") or f.get("name") or "file"
-            try:
-                await status.edit_text(
-                    "⬇️ (%d/%d) %s — %.1f MB" %
-                    (i, len(files), label, (f.get("size") or 0) / 1048576.0)
-                )
-            except TelegramError:
-                pass
-
             tmp_path = os.path.join(TMP_DIR, "mega_%s_%d" % (chat_id, i))
             try:
                 await mega_folder.download_file(f, folder_handle, tmp_path)
@@ -209,25 +208,53 @@ async def _download_and_send(update: Update, context, status, info):
                             document=fh, filename=f.get("name") or "file")
                     sent += 1
                 else:
-                    await update.message.reply_text(
+                    sent_link += 1
+                    problems.append(
                         "📦 %s is %.0f MB — too big for Telegram bots (50 MB limit).\n"
                         "Direct MEGA link: %s" %
                         (f.get("name"), size / 1048576.0,
                          mega_folder.public_file_link(f))
                     )
-                    sent_link += 1
             except MegaError as exc:
                 failed += 1
-                await update.message.reply_text("⚠️ %s: %s" % (label, exc))
+                problems.append("⚠️ %s: %s" % (label, exc))
             except Exception:
                 log.exception("download/send failed for %s", label)
                 failed += 1
-                await update.message.reply_text("⚠️ %s: download failed" % label)
+                problems.append("⚠️ %s: download failed" % label)
             finally:
                 try:
                     if os.path.exists(tmp_path):
                         os.remove(tmp_path)
                 except OSError:
+                    pass
+
+            # throttle the progress edits (Telegram flood-limits edits too)
+            now = time.monotonic()
+            if i < len(files) and now - last_edit >= EDIT_EVERY:
+                last_edit = now
+                try:
+                    await status.edit_text(
+                        "⬇️ (%d/%d) %s — %.1f MB" %
+                        (i, len(files), label, (f.get("size") or 0) / 1048576.0)
+                    )
+                except TelegramError:
+                    pass
+
+        if problems:
+            chunks = []
+            current = ""
+            for p in problems:
+                if len(current) + len(p) > 3500:
+                    chunks.append(current)
+                    current = ""
+                current += p + "\n"
+            if current:
+                chunks.append(current)
+            for chunk in chunks:
+                try:
+                    await update.message.reply_text(chunk)
+                except TelegramError:
                     pass
 
         await update.message.reply_text(
@@ -239,6 +266,12 @@ async def _download_and_send(update: Update, context, status, info):
         cancel_flags.discard(chat_id)
 
 
+async def on_error(update, context):
+    # keeps Telegram hiccups (flood control, bad gateway, conflicts) as log
+    # lines instead of looking like crashes
+    log.error("Telegram error: %s", context.error)
+
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set — add it in Render → Environment.")
@@ -248,6 +281,7 @@ def main():
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_error_handler(on_error)
     log.info("Bot starting (long polling). Health server on port %d.", PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
