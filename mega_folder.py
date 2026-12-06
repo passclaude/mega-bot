@@ -1,18 +1,13 @@
 """
-mega_folder.py — v8.7
+mega_folder.py — v8.8
 
 MEGA access for the Telegram bot.
 
-v8.7: PASSWORD-PROTECTED folder links ("Protected Share Links").
-* These links have THREE parts: folder/<handle>#<nodeKey>#<pad> — the pad
-  holds the file keys, encrypted. MEGA masks the pad in API responses
-  (CVE-2025-13223 fix) and only releases the folder NAME without it.
-* The bot now: detects protected links, asks for the password, and tries
-  every plausible way to decrypt the pad with it (each candidate share key
-  is validated against real file names, so wrong guesses are dropped).
-* If the link is missing its pad part, the bot says so clearly — the
-  COMPLETE original link is required.
-* /debug reports the extra link parts and the hint field too.
+v8.8: /debug now reports the bot's egress IP and country — MEGA
+region-locks some folders (the API returns the tree WITHOUT file keys
+for blocked regions), so we need to know where the bot's requests
+come from. Everything else unchanged from v8.7 (password-protected
+'pad' link support).
 """
 
 import base64
@@ -54,10 +49,6 @@ class MegaWrongPassword(MegaError):
     """A password was given but it did not unlock the folder."""
 
 
-# ---------------------------------------------------------------------------
-# small helpers
-# ---------------------------------------------------------------------------
-
 def b64url_decode(s):
     s = s.replace("-", "+").replace("_", "/")
     return base64.b64decode(s + "=" * (-len(s) % 4))
@@ -68,7 +59,6 @@ def b64url_encode(b):
 
 
 def xor_with_key(data, key):
-    """XOR data with key, repeating the key if data is longer."""
     return bytes(c ^ key[i % len(key)] for i, c in enumerate(data))
 
 
@@ -81,19 +71,13 @@ def aes_ecb_decrypt(key, data):
 
 
 def aes_cbc_decrypt(key, data):
-    """MEGA attributes are AES-CBC with an all-zero IV."""
     return AES.new(key, AES.MODE_CBC, b"\x00" * 16).decrypt(data)
 
-
-# ---------------------------------------------------------------------------
-# MEGA API
-# ---------------------------------------------------------------------------
 
 _seq = 0
 
 
 async def _api(payload, folder_handle=None):
-    """One MEGA API call. Raises MegaError on API error codes."""
     global _seq
     _seq += 1
     url = "%s?id=%d" % (API_URL, _seq)
@@ -112,10 +96,6 @@ async def _api(payload, folder_handle=None):
     return data
 
 
-# ---------------------------------------------------------------------------
-# link parsing
-# ---------------------------------------------------------------------------
-
 _LINK_RE = re.compile(
     r"mega(?:\.nz|\.io)/"
     r"(?:file/(?P<fh>[A-Za-z0-9_-]{8})#(?P<fk>[A-Za-z0-9_-]+)"
@@ -127,9 +107,6 @@ _LINK_RE = re.compile(
 
 
 def _parse_link(text):
-    """Finds the first MEGA link inside *text*.
-    Returns (is_file_link, handle, key_parts) or None.
-    key_parts holds EVERY # fragment: [nodeKey, pad, ...] for protected links."""
     m = _LINK_RE.search(text)
     if not m:
         return None
@@ -147,13 +124,7 @@ def _parse_link(text):
     return is_file, handle, key_parts
 
 
-# ---------------------------------------------------------------------------
-# crypto / node handling
-# ---------------------------------------------------------------------------
-
 def _decrypt_attrs(attr_b64, key):
-    """Decrypt a node's 'a' attribute into a dict, or None.
-    Tries AES-CBC (zero IV, the MEGA standard) first, then ECB as fallback."""
     if not attr_b64 or not key or len(key) not in (16, 24, 32):
         return None
     try:
@@ -185,8 +156,6 @@ def _decrypt_attrs(attr_b64, key):
 
 
 def _attrs_valid(attr_b64, key):
-    """Strict key check: a key only counts as correct when the attributes
-    decrypt into REAL MEGA attributes (a dict containing a non-empty name)."""
     obj = _decrypt_attrs(attr_b64, key)
     if isinstance(obj, dict) and isinstance(obj.get("n"), str) and obj["n"]:
         return obj
@@ -201,8 +170,6 @@ def _attr_name(attr_b64, key):
 
 
 def _file_aes_iv(stored):
-    """Content key/IV from the stored file key.
-    32-byte keys: the second half is stored XORed with the AES key."""
     aes_key = stored[:16]
     if len(stored) == 32:
         iv = _xor_same(stored[16:], stored[:16])
@@ -225,9 +192,6 @@ def _enc_candidates(k_field):
 
 
 def _recover_key(enc_list, parent_keys, attr_b64):
-    """Try XOR and AES-ECB with every candidate parent key; a key only
-    counts as recovered when the node's attributes decrypt into real
-    MEGA attributes (with a name)."""
     for enc in enc_list:
         if not enc or len(enc) not in (16, 32):
             continue
@@ -246,8 +210,6 @@ def _recover_key(enc_list, parent_keys, attr_b64):
 
 
 def _password_seed_keys(key_parts, password):
-    """Key candidates for password links that carry salt+ciphertext inside
-    the link's key part."""
     decoded = []
     for part in key_parts:
         try:
@@ -288,7 +250,6 @@ def _password_seed_keys(key_parts, password):
 
 
 def _cr_triples(raw):
-    """Read the 'cr' share chain in every wire format MEGA has used."""
     triples = []
     cr = raw.get("cr") if isinstance(raw, dict) else None
     if not isinstance(cr, list) or not cr:
@@ -330,8 +291,6 @@ def _cr_triples(raw):
 
 
 def _dec_candidates(sk, enc_b):
-    """The two ways a key can hide inside enc: AES-ECB (the MEGA standard)
-    and plain XOR."""
     out = []
     try:
         out.append(aes_ecb_decrypt(sk, enc_b))
@@ -342,12 +301,11 @@ def _dec_candidates(sk, enc_b):
 
 
 def _try_unlock(nodes, seeds, handle, raw=None):
-    """Self-validating walk that recovers every node key it can."""
     by_h = {n.get("h"): n for n in nodes}
     triples = _cr_triples(raw) if raw is not None else []
 
-    share_keys = {}        # share handle -> share key (16 bytes)
-    all_keys = []          # every 16-byte key we own
+    share_keys = {}
+    all_keys = []
     for sk in (seeds or []):
         if sk and len(sk) >= 16:
             share_keys.setdefault(handle, sk[:16])
@@ -369,7 +327,6 @@ def _try_unlock(nodes, seeds, handle, raw=None):
     for _ in range(64):
         progress = False
 
-        # ---- 1) the 'cr' share chain ----
         for parent, child, enc in triples:
             if child in resolved:
                 continue
@@ -398,15 +355,12 @@ def _try_unlock(nodes, seeds, handle, raw=None):
                 if child in resolved:
                     break
 
-        # ---- 2) node keys from k entries / seeds / parent keys ----
         remaining = []
         for n in pending:
             attrs = n.get("a") or ""
             encs = _enc_candidates(n.get("k") or "")
             key = None
 
-            # a) k entries: try the named share's key first, then every key
-            #    we own — and LEARN which key opens which share
             for part in (n.get("k") or "").split("/"):
                 if ":" not in part:
                     continue
@@ -436,14 +390,12 @@ def _try_unlock(nodes, seeds, handle, raw=None):
                 if key is not None:
                     break
 
-            # b) the node's key may BE one of our keys (the share root)
             if key is None:
                 for sk in list(all_keys):
                     if _attrs_valid(attrs, sk):
                         key = sk
                         break
 
-            # c) brute force: XOR / ECB with the parent's key and all keys
             if key is None:
                 parent_keys = []
                 pk = resolved.get(n.get("p"))
@@ -526,7 +478,6 @@ def _try_unlock(nodes, seeds, handle, raw=None):
 
 
 def _debug_dump(handle, raw, nodes):
-    """Dump the raw response structure to the logs for diagnosis."""
     try:
         keys = list(raw.keys()) if isinstance(raw, dict) else str(type(raw))
         with_k = sum(1 for n in nodes if n.get("k"))
@@ -546,11 +497,7 @@ def _debug_dump(handle, raw, nodes):
         log.exception("MEGA DEBUG dump failed")
 
 
-# ---------------------------------------------------------------------------
-# download-URL request variants
-# ---------------------------------------------------------------------------
-
-_G_CACHE = {}   # folder handle -> ("OK", body, use_url_n)
+_G_CACHE = {}
 
 
 def _g_attempts(entry, folder_handle):
@@ -579,21 +526,11 @@ def _g_attempts(entry, folder_handle):
     return out
 
 
-# ---------------------------------------------------------------------------
-# password-protected links (the 'pad' scheme)
-# ---------------------------------------------------------------------------
-
 def _try_unlock_with_pad(pad_b, node_key, password, nodes, handle, raw):
-    """The URL's third segment ('pad') holds the encrypted file keys. Try
-    every plausible way to decrypt it with the password; every candidate
-    share key is validated by actually decrypting files, so wrong guesses
-    never produce corrupt output."""
     pw = password.encode("utf-8")
-
-    # 1) candidate AES keys for the pad segment
     mats = []
     try:
-        mats.append(b64url_decode(password))     # megajs parseKey style
+        mats.append(b64url_decode(password))
     except Exception:
         pass
     mats.append(pw)
@@ -613,7 +550,6 @@ def _try_unlock_with_pad(pad_b, node_key, password, nodes, handle, raw):
         if len(m) >= 32 and m[:32] not in aes_keys:
             aes_keys.append(m[:32])
 
-    # 2) decrypt the pad segment
     plaintexts = []
     for ak in aes_keys:
         if pad_b and len(pad_b) % 16 == 0:
@@ -626,7 +562,6 @@ def _try_unlock_with_pad(pad_b, node_key, password, nodes, handle, raw):
             except Exception:
                 pass
 
-    # 3) interpret the decrypted pad
     extra_seeds = []
     for pt in plaintexts:
         text = pt.rstrip(b"\x00")
@@ -636,8 +571,6 @@ def _try_unlock_with_pad(pad_b, node_key, password, nodes, handle, raw):
         except Exception:
             pass
         if isinstance(obj, dict) and obj.get("shareNodeKeys") and obj.get("key"):
-            # MEGA padFolderInfo structure: share keys encrypted with the
-            # derived pad key (its first 16 bytes, AES-ECB)
             try:
                 padkey = b64url_decode(obj["key"])[:16]
                 for h, kb in zip(obj.get("shareNodeHandles") or [],
@@ -648,7 +581,6 @@ def _try_unlock_with_pad(pad_b, node_key, password, nodes, handle, raw):
                         extra_seeds.append(sk)
             except Exception:
                 pass
-        # raw key material
         if len(pt) >= 32:
             extra_seeds.append(pt[:16])
             extra_seeds.append(pt[16:32])
@@ -661,13 +593,7 @@ def _try_unlock_with_pad(pad_b, node_key, password, nodes, handle, raw):
     return _try_unlock(nodes, extra_seeds, handle, raw=raw)
 
 
-# ---------------------------------------------------------------------------
-# public functions used by bot.py
-# ---------------------------------------------------------------------------
-
 async def open_link(text, password=None):
-    """Open a MEGA folder or file link. Raises MegaPasswordRequired when a
-    password is needed and none was given."""
     parsed = _parse_link(text)
     if not parsed:
         raise MegaError("Please send a MEGA link like https://mega.nz/folder/xxxx#yyyy")
@@ -679,7 +605,6 @@ async def open_link(text, password=None):
     if not key_parts:
         raise MegaError("The folder link is missing its key (the part after '#').")
 
-    # password-protected links: key_parts[0] = folder key, key_parts[1] = pad
     pad_segment = None
     for extra in key_parts[1:]:
         if not extra.startswith("!") and pad_segment is None:
@@ -711,21 +636,18 @@ async def open_link(text, password=None):
 
     protected = bool(raw.get("pad")) or bool(pad_segment)
 
-    # 1) password-free attempt (normal, unprotected links)
     info = _try_unlock(nodes, seeds, handle, raw=raw)
     if info is not None and info["files"]:
         return {"type": "folder", "handle": handle, "folder_handle": handle,
                 "name": info["name"], "files": info["files"],
                 "locked": info["locked"]}
 
-    # 2) password-protected link
     if protected:
         if not password:
             raise MegaPasswordRequired(
                 "🔒 This MEGA folder is password-protected.\n"
                 "Send me the password (or /cancel).")
         if not pad_segment:
-            # the link is missing its pad part — the forwarded link is incomplete
             log.info("folder %s: protected link without a pad segment", handle)
             _debug_dump(handle, raw, nodes)
             raise MegaError(
@@ -748,7 +670,6 @@ async def open_link(text, password=None):
             "Wrong password — or the link is still incomplete. "
             "Double-check both with the sender.")
 
-    # 3) old-style password links
     if password:
         pw_seeds = list(seeds)
         pw_seeds.extend(_password_seed_keys(key_parts, password))
@@ -799,8 +720,6 @@ async def _open_file_link(handle, key_b64):
 
 
 async def download_file(entry, folder_handle, dest_path):
-    """Download one unlocked file and decrypt it on the fly into dest_path.
-    (Chunk MACs are not verified — fine for this use case.)"""
     url = None
     total = 0
     last_error = "MEGA gave no download URL"
@@ -847,8 +766,6 @@ async def download_file(entry, folder_handle, dest_path):
 
 
 async def debug_link(text):
-    """Fetch the raw folder response and return a compact text report
-    (used by the bot's /debug command)."""
     parsed = _parse_link(text)
     if not parsed:
         raise MegaError("That does not look like a MEGA link.")
@@ -860,8 +777,18 @@ async def debug_link(text):
     if len(key_parts) > 1:
         lines.append("extra link parts after the key: %s" % key_parts[1:])
     else:
-        lines.append("extra link parts after the key: NONE "
-                     "(protected links need one more!)")
+        lines.append("extra link parts after the key: NONE")
+
+    # WHERE do the bot's MEGA requests come from? (geo-restriction check)
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.get("https://ipinfo.io/json")
+            geo = r.json()
+            lines.append("BOT egress IP: %s  (%s, %s, country=%s)" % (
+                geo.get("ip"), geo.get("city"), geo.get("region"),
+                geo.get("country")))
+    except Exception as exc:
+        lines.append("bot egress IP check failed: %s" % exc)
 
     raw = await _api({"a": "f", "c": 1, "r": 1}, folder_handle=handle)
     nodes = raw.get("f") or []
@@ -880,7 +807,6 @@ async def debug_link(text):
     if len(nodes) > 6:
         lines.append("… %d more node(s) not shown" % (len(nodes) - 6))
 
-    # unlock attempt
     seeds = []
     link_key = None
     if key_parts:
@@ -916,6 +842,5 @@ async def debug_link(text):
 
 
 def public_file_link(entry):
-    """Permanent mega.nz/file link — used when a file is too big for Telegram."""
     return "https://mega.nz/file/%s#%s" % (entry["handle"],
                                            b64url_encode(entry["key_stored"]))
