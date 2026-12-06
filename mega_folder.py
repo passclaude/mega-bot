@@ -1,22 +1,24 @@
 """
-mega_folder.py — v8.4
+mega_folder.py — v8.5
 
 MEGA access for the Telegram bot. Works WITHOUT any MEGA account.
 
-v8.4 fixes (why your last folder failed):
-* STRICT key checking. Before, a wrong key could "pass" the check by
-  randomly decrypting to an empty {} — you got broken files named like
-  'e451GazC', and password-protected folders never asked for a password.
-* The 'cr' share chain is now read correctly. Folder keys are 16 bytes,
-  FILE keys are 32 bytes — the old code skipped all 32-byte ones, so
-  files inside re-shared sub-folders could never be decrypted (that was
-  your "3144 node(s) could not be decrypted"). The chain is now followed
-  up to 50 levels deep instead of 3.
-* Password links: the derived key is also tried directly as share key.
-* download_file: removed a cache bug where ONE failed file blocked every
-  remaining file of the folder. Failures are now written to the log.
+v8.5 fix (why files stayed locked):
+* The unlock is now ONE continuous walk. MEGA hides the keys of files that
+  sit inside re-shared sub-folders in a "share chain" (the 'cr' field), and
+  each chain key is encrypted with the key of the folder above it — a key
+  that is only known AFTER that folder has been unlocked. v8.4 read the
+  chain too early and missed it. Now the chain is re-checked on every round
+  of the walk, so keys cascade correctly.
+* The chain is read in every format MEGA has used (triples, flat lists,
+  grouped lists) — every candidate key is still verified against the
+  file's real name, so wrong guesses can never slip through.
+* If a folder opens but its files stay locked, the bot now says so clearly
+  instead of claiming the folder is empty.
+* NEW: /debug <link> command — prints the raw MEGA response structure into
+  the chat, so a failing folder can be diagnosed exactly.
 
-Used by bot.py:  open_link(), download_file(), public_file_link()
+Used by bot.py:  open_link(), download_file(), public_file_link(), debug_link()
 """
 
 import base64
@@ -188,9 +190,8 @@ def _decrypt_attrs(attr_b64, key):
 
 
 def _attrs_valid(attr_b64, key):
-    """NEW in v8.4: strict key check.
-    A key only counts as correct when the attributes decrypt into REAL
-    MEGA attributes (a dict containing a non-empty file/folder name).
+    """Strict key check: a key only counts as correct when the attributes
+    decrypt into REAL MEGA attributes (a dict containing a non-empty name).
     This stops wrong keys that accidentally decrypt to '{}'."""
     obj = _decrypt_attrs(attr_b64, key)
     if isinstance(obj, dict) and isinstance(obj.get("n"), str) and obj["n"]:
@@ -276,7 +277,7 @@ def _password_seed_keys(key_parts, password):
             salt = blob[salt_off:salt_off + 16]
             dk = hashlib.pbkdf2_hmac("sha512", pw, salt,
                                      PBKDF2_ITERATIONS, dklen=32)
-            # v8.4: some links use the derived key directly
+            # some links use the derived key directly
             seeds.append(dk[:16])
             seeds.append(dk)
             for enc_off in offs:
@@ -295,35 +296,103 @@ def _password_seed_keys(key_parts, password):
 
 
 def _cr_triples(raw):
-    """NEW in v8.4: read the 'cr' share chain from the response.
-    Each entry is [shareHandle, nodeHandle, encKey] — encKey is the node's
-    key, AES-ECB-encrypted with the share key of shareHandle.
-    Folder keys are 16 bytes, FILE keys are 32 bytes."""
-    out = []
+    """Read the 'cr' share chain, in EVERY wire format MEGA has used:
+      1) [[parent, child, key], ...]
+      2) [p1, c1, k1, p2, c2, k2, ...]           (flat)
+      3) [parent, [children], [keys]]            (grouped)
+      4) [[parent, [children], [keys]], ...]
+    Wrong shapes are harmless: every candidate key is validated against the
+    child node's real attributes before being used."""
+    triples = []
     cr = raw.get("cr") if isinstance(raw, dict) else None
-    if isinstance(cr, list):
-        for item in cr:
-            if (isinstance(item, (list, tuple)) and len(item) >= 3
-                    and all(isinstance(x, str) for x in item[:3])):
-                out.append((item[0], item[1], item[2]))
+    if not isinstance(cr, list) or not cr:
+        return triples
+
+    def add(p, c, k):
+        if isinstance(p, str) and isinstance(c, str) and isinstance(k, str):
+            triples.append((p, c, k))
+
+    for item in cr:
+        if isinstance(item, (list, tuple)):
+            if len(item) == 3 and all(isinstance(x, str) for x in item):
+                add(item[0], item[1], item[2])
+            elif (len(item) == 3 and isinstance(item[0], str)
+                  and isinstance(item[1], list) and isinstance(item[2], list)):
+                for c, k in zip(item[1], item[2]):
+                    add(item[0], c, k)
+            elif (len(item) == 3 and isinstance(item[0], str)
+                  and isinstance(item[1], str) and isinstance(item[2], list)):
+                for k in item[2]:
+                    add(item[0], item[1], k)
+
+    if all(isinstance(x, str) for x in cr) and len(cr) >= 3 and len(cr) % 3 == 0:
+        for i in range(0, len(cr), 3):
+            add(cr[i], cr[i + 1], cr[i + 2])
+
+    if (len(cr) == 3 and isinstance(cr[0], str)
+            and isinstance(cr[1], list) and isinstance(cr[2], list)):
+        for c, k in zip(cr[1], cr[2]):
+            add(cr[0], c, k)
+
+    seen = set()
+    out = []
+    for t in triples:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
     return out
 
 
-def _resolve_cr_keys(raw, nodes, folder_handle, seed_keys):
-    """NEW in v8.4: decrypt the 'cr' chain to a fixpoint (deep nesting OK).
-    Returns ({nodeHandle: keyBytes}, {shareHandle: shareKeyBytes})."""
+def _dec_candidates(sk, enc_b):
+    """The two ways a key can hide inside enc: AES-ECB (the MEGA standard)
+    and plain XOR. Both results are validated before use."""
+    out = []
+    try:
+        out.append(aes_ecb_decrypt(sk, enc_b))
+    except Exception:
+        pass
+    out.append(xor_with_key(enc_b, sk))
+    return out
+
+
+def _try_unlock(nodes, seeds, handle, raw=None):
+    """Self-validating walk that recovers every node key it can.
+
+    ONE continuous loop combining all key sources:
+      * the 'cr' share chain — re-checked every round, because a chain key
+        is encrypted with the key of the folder above it, which is only
+        known once that folder has been unlocked;
+      * each node's 'k' entries (encrypted with the covering share key);
+      * the seed keys from the link;
+      * the parent folder's key.
+    """
     by_h = {n.get("h"): n for n in nodes}
-    triples = _cr_triples(raw)
-    share_keys, all_keys = {}, []
-    for sk in (seed_keys or []):
+    triples = _cr_triples(raw) if raw is not None else []
+
+    share_keys = {}        # share handle -> share key (16 bytes)
+    all_keys = []          # every 16-byte key we own
+    for sk in (seeds or []):
         if sk and len(sk) >= 16:
-            share_keys.setdefault(folder_handle, sk[:16])
+            share_keys.setdefault(handle, sk[:16])
             if sk[:16] not in all_keys:
                 all_keys.append(sk[:16])
-    resolved = {}
 
-    for _ in range(50):                      # nesting-depth guard
+    pending = [n for n in nodes if n.get("t") in (0, 1, 2)]
+    resolved = {}          # node handle -> stored key bytes
+    files = []
+    name_debug = []
+
+    def remember(node_h, cand, node):
+        resolved[node_h] = cand
+        if node is not None and node.get("t") in (1, 2):
+            share_keys[node_h] = cand[:16]
+        if cand[:16] not in all_keys:
+            all_keys.append(cand[:16])
+
+    for _ in range(64):    # depth guard for long share chains
         progress = False
+
+        # ---- 1) the 'cr' share chain ----
         for parent, child, enc in triples:
             if child in resolved:
                 continue
@@ -336,91 +405,68 @@ def _resolve_cr_keys(raw, nodes, folder_handle, seed_keys):
                 continue
             if len(enc_b) not in (16, 32):
                 continue
-            sks = [share_keys[parent]] if parent in share_keys else all_keys
+            sks = []
+            for cand_sk in (share_keys.get(parent), resolved.get(parent)):
+                if cand_sk is not None and cand_sk not in sks:
+                    sks.append(cand_sk)
+            for cand_sk in all_keys:
+                if cand_sk not in sks:
+                    sks.append(cand_sk)
             for sk in sks:
-                try:
-                    cand = aes_ecb_decrypt(sk, enc_b)
-                except Exception:
-                    continue
-                if _attrs_valid(node.get("a") or "", cand[:16]):
-                    resolved[child] = cand
-                    if node.get("t") in (1, 2):   # a folder that is itself a share
-                        share_keys[child] = cand[:16]
-                        if cand[:16] not in all_keys:
-                            all_keys.append(cand[:16])
-                    progress = True
+                for cand in _dec_candidates(sk, enc_b):
+                    if len(cand) >= 16 and _attrs_valid(node.get("a") or "", cand[:16]):
+                        remember(child, cand, node)
+                        progress = True
+                        break
+                if child in resolved:
                     break
-        if not progress:
-            break
-    return resolved, share_keys
 
-
-def _try_unlock(nodes, seeds, handle, cr_resolved=None, share_keys=None):
-    """Self-validating walk: recover every node key we can, starting from
-    the seed keys and the keys recovered from the 'cr' share chain."""
-    cr_resolved = cr_resolved or {}
-    share_keys = share_keys or {}
-
-    key_pool = [s for s in seeds if s and len(s) in (16, 24, 32)]
-    for v in share_keys.values():
-        if v not in key_pool:
-            key_pool.append(v)
-
-    by_h = {n.get("h"): n for n in nodes}
-    pending = [n for n in nodes if n.get("t") in (0, 1, 2)]
-    resolved = {}          # node handle -> key bytes (validated via attrs)
-    files = []
-    name_debug = []
-
-    for _ in range(32):    # tree-depth guard (breaks early when stuck)
-        progress = False
+        # ---- 2) node keys from k entries / seeds / parent keys ----
         remaining = []
         for n in pending:
             attrs = n.get("a") or ""
             encs = _enc_candidates(n.get("k") or "")
-            key = cr_resolved.get(n.get("h"))    # already validated
+            key = None
 
-            # a) k entries that name a share we hold the key for
-            if key is None:
-                for part in (n.get("k") or "").split("/"):
-                    if ":" not in part:
-                        continue
-                    sh, kb64 = part.split(":", 1)
-                    sk = share_keys.get(sh)
-                    if sk is None:
-                        continue
-                    try:
-                        cand = aes_ecb_decrypt(sk, b64url_decode(kb64))
-                    except Exception:
-                        continue
-                    if len(cand) in (16, 32) and _attrs_valid(attrs, cand[:16]):
-                        key = cand
-                        break
+            # a) k entries that name a share we hold a key for
+            for part in (n.get("k") or "").split("/"):
+                if ":" not in part:
+                    continue
+                sh, kb64 = part.split(":", 1)
+                sk = share_keys.get(sh)
+                if sk is None:
+                    continue
+                try:
+                    cand = aes_ecb_decrypt(sk, b64url_decode(kb64))
+                except Exception:
+                    continue
+                if len(cand) in (16, 32) and _attrs_valid(attrs, cand[:16]):
+                    key = cand
+                    break
 
-            # b) the node's key may BE one of the seed keys (the share root)
+            # b) the node's key may BE one of our keys (the share root)
             if key is None:
-                for sk in key_pool:
-                    if n.get("t") == 0 and len(sk) == 32 and _attrs_valid(attrs, sk[:16]):
+                for sk in list(all_keys):
+                    if _attrs_valid(attrs, sk):
                         key = sk
                         break
-                    if _attrs_valid(attrs, sk[:16]):
-                        key = sk[:16]
-                        break
 
-            # c) decrypt the node's k with its parent's key and/or all keys
+            # c) brute force: XOR / ECB with the parent's key and all keys
             if key is None:
                 parent_keys = []
                 pk = resolved.get(n.get("p"))
                 if pk is not None:
                     parent_keys.append(pk)
-                parent_keys.extend(key_pool)
+                for sk in all_keys:
+                    if sk not in parent_keys:
+                        parent_keys.append(sk)
                 key = _recover_key(encs, parent_keys, attrs)
 
             if key is None:
                 remaining.append(n)
                 continue
 
-            resolved[n.get("h")] = key
+            remember(n.get("h"), key, n)
             if n.get("t") == 0:
                 aes_key, iv = _file_aes_iv(key)
                 obj = _attrs_valid(attrs, aes_key)
@@ -485,19 +531,27 @@ def _try_unlock(nodes, seeds, handle, cr_resolved=None, share_keys=None):
     if pending:
         log.info("folder %s: %d node(s) could not be decrypted", handle, len(pending))
 
-    return {"name": root_name or ("folder_" + handle), "files": files}
+    return {"name": root_name or ("folder_" + handle), "files": files,
+            "locked": len(pending)}
 
 
 def _debug_dump(handle, raw, nodes):
-    """Dump the response structure to the logs for diagnosis."""
+    """Dump the raw response structure to the logs for diagnosis."""
     try:
         keys = list(raw.keys()) if isinstance(raw, dict) else str(type(raw))
-        log.info("MEGA DEBUG folder=%s response-keys=%s nodes=%d",
-                 handle, keys, len(nodes))
-        for n in nodes[:12]:
-            log.info("MEGA DEBUG node h=%s p=%s t=%s s=%s k=%r a=%r",
-                     n.get("h"), n.get("p"), n.get("t"), n.get("s"),
-                     (n.get("k") or "")[:40], (n.get("a") or "")[:24])
+        with_k = sum(1 for n in nodes if n.get("k"))
+        with_a = sum(1 for n in nodes if n.get("a"))
+        log.info("MEGA DEBUG folder=%s response-keys=%s nodes=%d with_k=%d with_a=%d",
+                 handle, keys, len(nodes), with_k, with_a)
+        if isinstance(raw, dict):
+            for extra in ("cr", "k", "s", "sk", "ok", "sr"):
+                if raw.get(extra) is not None:
+                    log.info("MEGA DEBUG %s = %.600s", extra, str(raw.get(extra)))
+        for n in nodes[:10]:
+            log.info("MEGA DEBUG node h=%s p=%s t=%s s=%s",
+                     n.get("h"), n.get("p"), n.get("t"), n.get("s"))
+            log.info("MEGA DEBUG   k=%.240s", n.get("k") or "")
+            log.info("MEGA DEBUG   a=%.120s", n.get("a") or "")
     except Exception:
         log.exception("MEGA DEBUG dump failed")
 
@@ -558,7 +612,6 @@ async def open_link(text, password=None):
     if not nodes:
         raise MegaError("Folder not found — is the link complete and still alive?")
 
-    # 1) normal folder link: the key after '#' unlocks the tree directly
     seeds = []
     try:
         plain = b64url_decode(key_parts[0])
@@ -566,26 +619,45 @@ async def open_link(text, password=None):
             seeds.append(plain)
     except Exception:
         pass
+    # some responses carry the share key at the top level ('k')
+    if isinstance(raw.get("k"), str):
+        try:
+            dk = b64url_decode(raw["k"])
+            if len(dk) in (16, 32) and dk not in seeds:
+                seeds.append(dk)
+        except Exception:
+            pass
 
-    # v8.4: follow the 'cr' share chain (nested shares, 16+32 byte keys)
-    cr_resolved, share_keys = _resolve_cr_keys(raw, nodes, handle, seeds)
-    info = _try_unlock(nodes, seeds, handle, cr_resolved, share_keys)
-    if info is not None:
+    # 1) normal folder link: the key after '#' unlocks the tree
+    info = _try_unlock(nodes, seeds, handle, raw=raw)
+    if info is not None and info["files"]:
         return {"type": "folder", "handle": handle, "folder_handle": handle,
-                "name": info["name"], "files": info["files"]}
+                "name": info["name"], "files": info["files"],
+                "locked": info["locked"]}
 
-    # 2) nothing decrypted -> really password-protected: derive keys
+    # 2) nothing useful decrypted -> try the password path
     if password:
         pw_seeds = _password_seed_keys(key_parts, password)
-        cr_resolved, share_keys = _resolve_cr_keys(raw, nodes, handle, pw_seeds)
-        info = _try_unlock(nodes, pw_seeds, handle, cr_resolved, share_keys)
-        if info is not None:
+        info = _try_unlock(nodes, pw_seeds, handle, raw=raw)
+        if info is not None and info["files"]:
             return {"type": "folder", "handle": handle, "folder_handle": handle,
-                    "name": info["name"], "files": info["files"]}
+                    "name": info["name"], "files": info["files"],
+                    "locked": info["locked"]}
         raise MegaWrongPassword("Wrong password — the folder stayed locked.")
 
-    log.info("folder %s: nothing decrypted with the link key (%d nodes, %d cr triples)",
-             handle, len(nodes), len(_cr_triples(raw)))
+    if info is not None and info["locked"]:
+        # the folder itself opened, but the files inside stayed locked
+        log.info("folder %s: opened, but %d item(s) stayed locked — dumping response",
+                 handle, info["locked"])
+        _debug_dump(handle, raw, nodes)
+        raise MegaError("The folder opened, but %d file(s) inside stayed locked. "
+                        "Send /debug with this link for details." % info["locked"])
+
+    if info is not None:
+        return {"type": "folder", "handle": handle, "folder_handle": handle,
+                "name": info["name"], "files": [], "locked": 0}
+
+    log.info("folder %s: nothing decrypted with the link key", handle)
     _debug_dump(handle, raw, nodes)
     raise MegaPasswordRequired("This folder is password-protected.")
 
@@ -615,9 +687,7 @@ async def _open_file_link(handle, key_b64):
 
 async def download_file(entry, folder_handle, dest_path):
     """Download one unlocked file and decrypt it on the fly into dest_path.
-    (Chunk MACs are not verified — fine for this use case.)
-    v8.4: no permanent FAILED cache anymore — one error no longer blocks
-    the whole folder, and failures are logged."""
+    (Chunk MACs are not verified — fine for this use case.)"""
     url = None
     total = 0
     last_error = "MEGA gave no download URL"
@@ -661,6 +731,51 @@ async def download_file(entry, folder_handle, dest_path):
     if total and os.path.exists(dest_path) and os.path.getsize(dest_path) > total:
         os.truncate(dest_path, total)
     return dest_path
+
+
+async def debug_link(text):
+    """Fetch the raw folder response and return a compact text report
+    (used by the bot's /debug command)."""
+    parsed = _parse_link(text)
+    if not parsed:
+        raise MegaError("That does not look like a MEGA link.")
+    is_file, handle, key_parts = parsed
+    if is_file:
+        raise MegaError("/debug works with FOLDER links (mega.nz/folder/...).")
+
+    raw = await _api({"a": "f", "c": 1, "r": 1}, folder_handle=handle)
+    nodes = raw.get("f") or []
+    lines = ["folder %s — %d node(s)" % (handle, len(nodes))]
+    if isinstance(raw, dict):
+        lines.append("response keys: %s" % list(raw.keys()))
+        for extra in ("cr", "k", "s", "sk", "ok"):
+            if raw.get(extra) is not None:
+                lines.append("%s = %.400s" % (extra, str(raw.get(extra))))
+    else:
+        lines.append("unexpected response type: %s" % type(raw).__name__)
+    for n in nodes[:8]:
+        lines.append("h=%s p=%s t=%s s=%s" % (n.get("h"), n.get("p"), n.get("t"), n.get("s")))
+        lines.append("  k=%.180s" % (n.get("k") or "(none)"))
+        lines.append("  a=%.60s" % (n.get("a") or "(none)"))
+    if len(nodes) > 8:
+        lines.append("… %d more node(s) not shown" % (len(nodes) - 8))
+
+    # also try the unlock and report the outcome
+    seeds = []
+    if key_parts:
+        try:
+            plain = b64url_decode(key_parts[0])
+            if len(plain) in (16, 32):
+                seeds.append(plain)
+        except Exception:
+            pass
+    info = _try_unlock(nodes, seeds, handle, raw=raw)
+    if info is None:
+        lines.append("unlock attempt: NOTHING decrypted")
+    else:
+        lines.append("unlock attempt: %d file(s) decrypted, %d item(s) still locked"
+                     % (len(info["files"]), info["locked"]))
+    return "\n".join(lines)
 
 
 def public_file_link(entry):
