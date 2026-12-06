@@ -93,7 +93,23 @@ async def cmd_cancel(update: Update, context):
     else:
         await update.message.reply_text("Nothing to cancel.")
 
-
+async def cmd_debug(update: Update, context):
+    """Dumps the raw MEGA response for a folder link into the chat."""
+    parts = (update.message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await update.message.reply_text("Usage: /debug <mega folder link>")
+        return
+    try:
+        report = await mega_folder.debug_link(parts[1].strip())
+    except MegaError as exc:
+        await update.message.reply_text("❌ %s" % exc)
+        return
+    except Exception as exc:
+        log.exception("debug failed")
+        await update.message.reply_text("❌ debug failed: %s" % exc)
+        return
+    for i in range(0, len(report), 3800):
+        await update.message.reply_text(report[i:i + 3800])
 async def handle_message(update: Update, context):
   async def cmd_debug(update: Update, context):
     """Dumps the raw MEGA response for a folder link into the chat."""
