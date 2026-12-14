@@ -1,335 +1,446 @@
 """
-bot.py — MEGA Telegram bot (v8.6) — use together with mega_folder.py
+mega_folder.py — MEGA public link helper for bot.py (v8.6)
 
-Changes in v8.6 (fixes):
-* Port fixed: uses the PORT value from the host, default 10000 (Render default).
-* Download folder is created at start (it did not exist -> download failed).
-* TMP_DIR and TEMP_DIR are both accepted (your Dockerfile used TEMP_DIR).
-* A failed Telegram send is now reported, not silently dropped.
+This file does the MEGA work for the bot. No MEGA account is needed.
+It opens public file links and public folder links, and it downloads the
+files with the keys from the link.
+
+Needs: requests, pycryptodome
 """
 
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import logging
-import os
-import threading
-import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import random
+import re
+import struct
 
-from dotenv import load_dotenv
-from telegram import Update
-from telegram.constants import ChatAction
-from telegram.error import TelegramError
-from telegram.ext import (Application, CommandHandler, MessageHandler,
-                          filters)
+import requests
+from Crypto.Cipher import AES
+from Crypto.Util import Counter
 
-import mega_folder
-from mega_folder import MegaError, MegaPasswordRequired, MegaWrongPassword
+API_URL = "https://g.api.mega.co.nz/cs"
+TIMEOUT = 60
+READ_CHUNK = 1 << 20          # 1 MB
 
-load_dotenv()
-
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-PORT = int(os.environ.get("PORT", "10000"))         # Render sets PORT (default 10000)
-MAX_SEND = 49 * 1024 * 1024          # Telegram bots can upload max 50 MB
-TMP_DIR = os.environ.get("TMP_DIR") or os.environ.get("TEMP_DIR") or "/tmp/downloads"
-EDIT_EVERY = 4.0                     # seconds between progress-message edits
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s | %(message)s",
-)
-log = logging.getLogger("bot")
-logging.getLogger("httpx").setLevel(logging.WARNING)
-
-pending_password = {}   # chat_id -> {"link": ..., "tries": n}
-active_jobs = set()     # chat_ids with a running download
-cancel_flags = set()    # chat_ids that requested cancel
+log = logging.getLogger("mega")
 
 
-class _Health(BaseHTTPRequestHandler):
-    def _reply(self, with_body=True):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        if with_body:
-            self.wfile.write(b"MEGA bot is running")
-
-    def do_GET(self):
-        self._reply()
-
-    def do_HEAD(self):
-        self._reply(with_body=False)
-
-    def do_POST(self):
-        self._reply(with_body=False)
-
-    def log_message(self, *args):
-        pass
+class MegaError(Exception):
+    """A problem the user can read (bad link, deleted folder, ...)."""
 
 
-def _start_health_server():
-    def run():
-        try:
-            HTTPServer(("0.0.0.0", PORT), _Health).serve_forever()
-        except Exception as exc:
-            log.error("health server stopped: %s", exc)
-    threading.Thread(target=run, daemon=True).start()
+class MegaPasswordRequired(MegaError):
+    """The link is password-protected and no password was given."""
 
 
-HELP_TEXT = (
-    "I download MEGA folders for you.\n\n"
-    "• Send a folder link (https://mega.nz/folder/xxxx#yyyy)\n"
-    "  → I open it instantly and send you every file inside it,\n"
-    "    including files in sub-folders.\n"
-    "• If (and only if) the folder is really password-protected,\n"
-    "  I ask for the password.\n"
-    "• Files over 50 MB are sent as a mega.nz link instead\n"
-    "  (that is Telegram's limit for bots).\n"
-    "• /debug <link> — show the raw MEGA response (for diagnosis).\n\n"
-    "Commands:\n/start — this help\n/cancel — stop the current job"
-)
+class MegaWrongPassword(MegaError):
+    """The password does not open this link."""
 
 
-async def cmd_start(update: Update, context):
-    await update.message.reply_text(HELP_TEXT)
+_API_ERRORS = {
+    -1: "MEGA returned an internal error. Try again.",
+    -2: "MEGA rejected the request (bad argument).",
+    -3: "MEGA is out of quota for now. Try again later.",
+    -4: "MEGA rate limit hit. Wait a minute and try again.",
+    -6: "Too many connections to MEGA. Try again in a minute.",
+    -9: "The folder or file does not exist. The link may be deleted.",
+    -11: "The link needs a password.",
+    -15: "The link is blocked.",
+    -16: "The link used too much bandwidth. Try again later.",
+    -17: "MEGA blocked this request. Try again later.",
+    -18: "MEGA closed the connection. Try again.",
+}
 
 
-async def cmd_cancel(update: Update, context):
-    chat_id = update.effective_chat.id
-    pending_password.pop(chat_id, None)
-    if chat_id in active_jobs:
-        cancel_flags.add(chat_id)
-        await update.message.reply_text("Stopping the current download…")
+def _api_error_text(code):
+    return _API_ERRORS.get(code, "MEGA error %s" % code)
+
+
+# --------------------------------------------------------------------------
+# base64 and byte helpers
+# --------------------------------------------------------------------------
+
+def _b64d(text):
+    text = text.replace("-", "+").replace("_", "/").replace(",", "")
+    text += "=" * (-len(text) % 4)
+    try:
+        return base64.b64decode(text)
+    except Exception:
+        raise MegaError("The link key is not valid base64. Check the link.")
+
+
+def _b64e(data):
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _words(data):
+    if len(data) % 4:
+        raise MegaError("The link key has a bad length. Check the link.")
+    return struct.unpack(">%dI" % (len(data) // 4), data)
+
+
+def _bytes(words):
+    return struct.pack(">%dI" % len(words), *words)
+
+
+def _file_key(raw):
+    """Make the AES key and the nonce from a public file key."""
+    w = _words(raw)
+    if len(w) == 8:
+        aes = _bytes([w[i] ^ w[i + 4] for i in range(4)])
+        nonce = (w[4], w[5])
+    elif len(w) == 4:
+        aes = raw
+        nonce = (0, 0)
     else:
-        await update.message.reply_text("Nothing to cancel.")
+        raise MegaError("The file key has a bad length. Check the link.")
+    return {"aes": aes, "nonce": nonce, "raw": raw}
 
 
-async def cmd_debug(update: Update, context):
-    """Dumps the raw MEGA response for a folder link into the chat."""
-    parts = (update.message.text or "").split(maxsplit=1)
-    if len(parts) < 2:
-        await update.message.reply_text("Usage: /debug <mega folder link>")
-        return
+def _folder_key(raw):
+    """Make the 16-byte AES key of a folder from the key in the link."""
+    w = _words(raw)
+    if len(w) == 8:
+        return _bytes([w[i] ^ w[i + 4] for i in range(4)])
+    if len(w) == 4:
+        return raw
+    raise MegaError("The folder key has a bad length. Check the link.")
+
+
+def _decrypt_node_key(encrypted, folder_key):
+    """Undo the MEGA-ECB step that hides a node key."""
+    return AES.new(folder_key, AES.MODE_ECB).decrypt(encrypted)
+
+
+def _decrypt_attrs(attr_b64, aes_key):
+    """Turn the 'a' field of a node into a dict with the name."""
     try:
-        report = await mega_folder.debug_link(parts[1].strip())
-    except MegaError as exc:
-        await update.message.reply_text("❌ %s" % exc)
-        return
-    except Exception as exc:
-        log.exception("debug failed")
-        await update.message.reply_text("❌ debug failed: %s" % exc)
-        return
-    for i in range(0, len(report), 3800):
-        await update.message.reply_text(report[i:i + 3800])
-
-
-async def handle_message(update: Update, context):
-    chat_id = update.effective_chat.id
-    text = (update.message.text or "").strip()
-    if not text:
-        return
-    looks_like_link = "mega.nz" in text.lower() or "mega.io" in text.lower()
-
-    # a new link always replaces a pending password request
-    if chat_id in pending_password and looks_like_link:
-        pending_password.pop(chat_id, None)
-
-    if chat_id in pending_password and not text.startswith("/"):
-        await _handle_password(update, context, text)
-        return
-
-    if not looks_like_link:
-        await update.message.reply_text(
-            "Send me a MEGA link (https://mega.nz/folder/xxxx#yyyy)."
-        )
-        return
-
-    if chat_id in active_jobs:
-        await update.message.reply_text("I'm still busy with the previous link — /cancel it first.")
-        return
-
-    status = await update.message.reply_text("🔎 Opening the MEGA link…")
+        raw = _b64d(attr_b64)
+    except MegaError:
+        return {}
+    if not raw or len(raw) % 16:
+        return {}
+    plain = AES.new(aes_key, AES.MODE_CBC, iv=b"\0" * 16).decrypt(raw)
+    plain = plain.rstrip(b"\0")
+    if plain[:4] != b"MEGA":
+        return {}
     try:
-        info = await mega_folder.open_link(text)
-    except MegaPasswordRequired:
-        pending_password[chat_id] = {"link": text, "tries": 0}
-        await status.edit_text(
-            "🔒 This MEGA folder is password-protected.\n"
-            "Send me the password (or /cancel)."
-        )
-        return
-    except MegaError as exc:
-        await status.edit_text("❌ %s" % exc)
-        return
-    except Exception as exc:
-        log.exception("unexpected error while opening link")
-        await status.edit_text("❌ Could not open the link: %s" % exc)
-        return
-
-    await _download_and_send(update, context, status, info)
+        return json.loads(plain[4:].decode("utf-8", "replace"))
+    except ValueError:
+        return {}
 
 
-async def _handle_password(update: Update, context, password):
-    chat_id = update.effective_chat.id
-    state = pending_password[chat_id]
-    status = await update.message.reply_text("🔓 Unlocking the folder…")
+# --------------------------------------------------------------------------
+# link parsing
+# --------------------------------------------------------------------------
+
+_PW_RE = re.compile(r"#P!([A-Za-z0-9_\-=]+)")
+_NEW_RE = re.compile(r"mega(?:\.co)?\.nz/(folder|file)/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)")
+_OLD_FOLDER_RE = re.compile(r"mega(?:\.co)?\.nz/#F!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)")
+_OLD_FILE_RE = re.compile(r"mega(?:\.co)?\.nz/#!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)")
+
+
+def _parse_link(link):
+    text = (link or "").strip()
+    m = _PW_RE.search(text)
+    if m:
+        return {"pw": m.group(1)}
+    m = _NEW_RE.search(text)
+    if m:
+        return {"type": m.group(1), "handle": m.group(2), "key": m.group(3)}
+    m = _OLD_FOLDER_RE.search(text)
+    if m:
+        return {"type": "folder", "handle": m.group(1), "key": m.group(2)}
+    m = _OLD_FILE_RE.search(text)
+    if m:
+        return {"type": "file", "handle": m.group(1), "key": m.group(2)}
+    return None
+
+
+def _decrypt_password_link(data_b64, password):
+    """Open a '#P!' link. Returns (handle, key bytes, is_folder)."""
+    data = _b64d(data_b64)
+    if len(data) < 2:
+        raise MegaError("This password link is broken. Ask for a new link.")
+    algorithm = data[0]
+    is_folder = data[1] == 0
+    enc_len = 16 if is_folder else 32
+    if len(data) < 2 + 6 + 32 + enc_len + 32:
+        raise MegaError("This password link is broken. Ask for a new link.")
+    handle_raw = data[2:8]
+    salt = data[8:40]
+    enc_key = data[40:40 + enc_len]
+    mac = data[40 + enc_len:40 + enc_len + 32]
+    signed = data[:40 + enc_len]
+
+    derived = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100000, 64)
+    if algorithm == 1:                      # old MEGA clients
+        calc = hmac.new(signed, derived[32:64], hashlib.sha256).digest()
+    elif algorithm == 2:                    # current MEGA clients
+        calc = hmac.new(derived[32:64], signed, hashlib.sha256).digest()
+    else:
+        raise MegaError("This password link uses a new method. Ask for a normal link.")
+    if not hmac.compare_digest(calc, mac):
+        raise MegaWrongPassword("Wrong password for this link.")
+
+    key = bytes(a ^ b for a, b in zip(enc_key, derived[:enc_len]))
+    return _b64e(handle_raw), key, is_folder
+
+
+# --------------------------------------------------------------------------
+# MEGA API
+# --------------------------------------------------------------------------
+
+def _api(payload, folder_handle=None):
+    params = {"id": str(random.randint(1, 2 ** 31 - 1))}
+    if folder_handle:
+        params["n"] = folder_handle
     try:
-        info = await mega_folder.open_link(state["link"], password=password)
-    except MegaWrongPassword:
-        state["tries"] += 1
-        if state["tries"] >= 3:
-            pending_password.pop(chat_id, None)
-            await status.edit_text(
-                "❌ Wrong password 3 times — giving up.\n"
-                "Send the folder link again to start over."
-            )
-        else:
-            await status.edit_text(
-                "❌ Wrong password (try %d/3).\nSend it again, or /cancel." % state["tries"]
-            )
-        return
-    except MegaError as exc:
-        pending_password.pop(chat_id, None)
-        await status.edit_text("❌ %s" % exc)
-        return
-    pending_password.pop(chat_id, None)
-    await _download_and_send(update, context, status, info)
+        resp = requests.post(API_URL, params=params, json=payload, timeout=TIMEOUT)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        raise MegaError("Cannot reach MEGA right now (%s)." % exc.__class__.__name__)
+    except ValueError:
+        raise MegaError("MEGA sent a reply I cannot read. Try again.")
+    if isinstance(data, int):
+        if data == -11:
+            raise MegaPasswordRequired("MEGA wants a password for this link.")
+        raise MegaError(_api_error_text(data))
+    if not isinstance(data, list):
+        raise MegaError("MEGA sent an unexpected reply. Try again.")
+    if not data:
+        raise MegaError("MEGA could not find this link. Check that the link is complete.")
+    if isinstance(data[0], int) and data[0] < 0:
+        code = data[0]
+        if code == -11:
+            raise MegaPasswordRequired("MEGA wants a password for this link.")
+        raise MegaError(_api_error_text(code))
+    return data
 
 
-async def _download_and_send(update: Update, context, status, info):
-    chat_id = update.effective_chat.id
-    files = info.get("files") or []
-    if not files:
-        await status.edit_text("📂 Nothing to download — the folder is empty.")
-        return
+def _list_folder(handle):
+    data = _api([{"a": "f", "c": 1, "r": 1, "ca": 1}], folder_handle=handle)
+    if not data or not isinstance(data[0], dict) or not isinstance(data[0].get("f"), list):
+        raise MegaError("MEGA did not send the folder list. Check the link.")
+    return data[0]["f"]
 
-    active_jobs.add(chat_id)
-    folder_handle = info.get("folder_handle")
-    total_mb = sum(f.get("size") or 0 for f in files) / 1048576.0
-    sent = sent_link = failed = 0
-    problems = []          # collected and sent as ONE message at the end
-    last_edit = 0.0
-    try:
-        try:
-            os.makedirs(TMP_DIR, exist_ok=True)
-        except OSError as exc:
-            log.error("cannot create %s: %s", TMP_DIR, exc)
 
-        try:
-            await status.edit_text(
-                "📂 %s\n🗂 %d file(s), %.1f MB total. Starting…" %
-                (info.get("name") or "MEGA folder", len(files), total_mb)
-            )
-        except TelegramError:
-            pass
+def _node_key_string(raw_key_field, handle):
+    """The 'k' field can hold one key or several keys, split by '/'."""
+    if not isinstance(raw_key_field, str):
+        return None
+    for part in raw_key_field.split("/"):
+        node_handle, sep, key = part.partition(":")
+        if sep and (node_handle == handle or not handle):
+            return key
+    first = raw_key_field.split("/", 1)[0]
+    _owner, sep, key = first.partition(":")
+    return key if sep and key else None
 
-        for i, f in enumerate(files, 1):
-            if chat_id in cancel_flags:
-                await update.message.reply_text(
-                    "⏹ Stopped by /cancel — %d/%d done." % (i - 1, len(files)))
-                return
 
-            label = f.get("path") or f.get("name") or "file"
-            tmp_path = os.path.join(TMP_DIR, "mega_%s_%d" % (chat_id, i))
+def _file_info_from_link(handle, key_b64):
+    data = _api([{"a": "g", "g": 1, "p": handle}])
+    if not data or not isinstance(data[0], dict) or "g" not in data[0]:
+        raise MegaError("MEGA will not give this file. The link may be broken.")
+    info = data[0]
+    key = _file_key(_b64d(key_b64))
+    attrs = _decrypt_attrs(info.get("at"), key["aes"])
+    return {
+        "name": attrs.get("n") or handle,
+        "size": int(info.get("s") or 0),
+        "path": attrs.get("n") or handle,
+        "h": handle,
+        "key": key,
+        "url": info["g"],
+        "public": True,
+    }
+
+
+def _folder_files(handle, key_b64):
+    folder_key = _folder_key(_b64d(key_b64))
+    raw_nodes = _list_folder(handle)
+
+    nodes = {}
+    for raw in raw_nodes:
+        if not isinstance(raw, dict) or not raw.get("h"):
+            continue
+        node = {
+            "h": raw["h"],
+            "p": raw.get("p"),
+            "t": int(raw.get("t") or 0),
+            "s": int(raw.get("s") or 0),
+            "name": None,
+            "key": None,
+        }
+        key_str = _node_key_string(raw.get("k"), raw["h"])
+        if key_str:
             try:
-                await mega_folder.download_file(f, folder_handle, tmp_path)
-                size = os.path.getsize(tmp_path)
-                if size <= MAX_SEND:
-                    await context.bot.send_chat_action(
-                        chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
-                    with open(tmp_path, "rb") as fh:
-                        await update.message.reply_document(
-                            document=fh,
-                            filename=f.get("name") or os.path.basename(label) or "file")
-                    sent += 1
+                plain = _decrypt_node_key(_b64d(key_str), folder_key)
+                if len(plain) == 32:
+                    node["key"] = _file_key(plain)
                 else:
-                    sent_link += 1
-                    problems.append(
-                        "📦 %s is %.0f MB — too big for Telegram bots (50 MB limit).\n"
-                        "Direct MEGA link: %s" %
-                        (f.get("name"), size / 1048576.0,
-                         mega_folder.public_file_link(f))
-                    )
-            except MegaError as exc:
-                failed += 1
-                problems.append("⚠️ %s: %s" % (label, exc))
-            except TelegramError as exc:
-                failed += 1
-                log.exception("telegram send failed for %s", label)
-                problems.append("⚠️ %s: Telegram refused the file (%s)" % (label, exc))
-            except Exception:
-                log.exception("download/send failed for %s", label)
-                failed += 1
-                problems.append("⚠️ %s: download failed" % label)
-            finally:
-                try:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                except OSError:
-                    pass
+                    node["folder_key"] = plain
+                node["name"] = (_decrypt_attrs(raw.get("a"), node["key"]["aes"] if node["key"] else plain)
+                                .get("n"))
+            except MegaError:
+                pass
+        if not node["name"]:
+            node["name"] = raw["h"]
+        nodes[node["h"]] = node
 
-            # throttle the progress edits (Telegram flood-limits edits too)
-            now = time.monotonic()
-            if i < len(files) and now - last_edit >= EDIT_EVERY:
-                last_edit = now
-                try:
-                    await status.edit_text(
-                        "⬇️ (%d/%d) %s — %.1f MB" %
-                        (i, len(files), label, (f.get("size") or 0) / 1048576.0)
-                    )
-                except TelegramError:
-                    pass
+    def full_path(node):
+        parts = [node["name"]]
+        parent = nodes.get(node.get("p"))
+        seen = 0
+        while parent is not None and seen < 32:
+            parts.append(parent["name"])
+            parent = nodes.get(parent.get("p"))
+            seen += 1
+        return "/".join(reversed(parts))
 
-        if problems:
-            chunks = []
-            current = ""
-            for p in problems:
-                if len(current) + len(p) > 3500:
-                    chunks.append(current)
-                    current = ""
-                current += p + "\n"
-            if current:
-                chunks.append(current)
-            for chunk in chunks:
-                try:
-                    await update.message.reply_text(chunk)
-                except TelegramError:
-                    pass
-
-        log.info("job chat=%s folder=%r sent=%d link=%d failed=%d",
-                 chat_id, info.get("name"), sent, sent_link, failed)
-        await update.message.reply_text(
-            "✅ Finished %s — sent: %d, sent as link: %d, failed: %d" %
-            (info.get("name") or "folder", sent, sent_link, failed)
-        )
-    finally:
-        active_jobs.discard(chat_id)
-        cancel_flags.discard(chat_id)
+    files = []
+    for node in nodes.values():
+        if node["t"] != 0 or not node.get("key"):
+            continue
+        files.append({
+            "name": node["name"],
+            "path": full_path(node),
+            "size": node["s"],
+            "h": node["h"],
+            "key": node["key"],
+            "folder_handle": handle,
+            "folder_key": key_b64,
+            "public": False,
+        })
+    files.sort(key=lambda f: (f["path"] or "").lower())
+    return files
 
 
-async def on_error(update, context):
-    # keeps Telegram hiccups (flood control, bad gateway, conflicts) as log
-    # lines instead of looking like crashes
-    log.error("Telegram error: %s", context.error)
+# --------------------------------------------------------------------------
+# public functions used by bot.py
+# --------------------------------------------------------------------------
+
+def _open_link_sync(link, password=None):
+    parsed = _parse_link(link)
+    if parsed is None:
+        raise MegaError("That is not a MEGA link. Send https://mega.nz/folder/... or /file/...")
+    if "pw" in parsed:
+        if not password:
+            raise MegaPasswordRequired("This link has a password.")
+        handle, key, is_folder = _decrypt_password_link(parsed["pw"], password)
+        parsed = {"type": "folder" if is_folder else "file",
+                  "handle": handle, "key": _b64e(key)}
+
+    if parsed["type"] == "file":
+        f = _file_info_from_link(parsed["handle"], parsed["key"])
+        return {"name": f["name"], "files": [f], "folder_handle": None}
+
+    files = _folder_files(parsed["handle"], parsed["key"])
+    return {"name": "MEGA folder", "files": files, "folder_handle": parsed["handle"]}
 
 
-def main():
-    # start the web server FIRST, so the host can see an open port
-    # even when the settings below are wrong
-    _start_health_server()
-    log.info("process started | PORT=%d | TMP_DIR=%s | token=%s",
-             PORT, TMP_DIR, "set" if BOT_TOKEN else "MISSING")
-    if not BOT_TOKEN:
-        log.error("BOT_TOKEN is not set — add it in Render → Environment, then redeploy.")
-        raise SystemExit(1)
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_start))
-    app.add_handler(CommandHandler("cancel", cmd_cancel))
-    app.add_handler(CommandHandler("debug", cmd_debug))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    app.add_error_handler(on_error)
-    log.info("Bot starting (long polling). Health server on port %d.", PORT)
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+async def open_link(link, password=None):
+    """Open a public link. Returns name, files and the folder handle."""
+    return await asyncio.to_thread(_open_link_sync, link, password)
 
 
-if __name__ == "__main__":
-    main()
+def _download_sync(f, folder_handle, tmp_path):
+    key = f["key"]
+    if f.get("url"):
+        url = f["url"]
+    else:
+        payload = {"a": "g", "g": 1, "n": f["h"]}
+        data = _api([payload], folder_handle=folder_handle)
+        if not data or not isinstance(data[0], dict) or "g" not in data[0]:
+            raise MegaError("MEGA will not give this file. Try again.")
+        url = data[0]["g"]
+
+    counter = Counter.new(128, initial_value=((key["nonce"][0] << 32) + key["nonce"][1]) << 64)
+    aes = AES.new(key["aes"], AES.MODE_CTR, counter=counter)
+
+    try:
+        resp = requests.get(url, stream=True, timeout=TIMEOUT)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise MegaError("Download from MEGA failed (%s)." % exc.__class__.__name__)
+
+    left = b""
+    written = 0
+    with open(tmp_path, "wb") as out:
+        while True:
+            part = resp.raw.read(READ_CHUNK)
+            if not part:
+                break
+            left += part
+            whole = len(left) - (len(left) % 16)
+            if whole:
+                out.write(aes.decrypt(left[:whole]))
+                written += whole
+                left = left[whole:]
+        if left:
+            out.write(aes.decrypt(left))
+            written += len(left)
+
+    expected = int(f.get("size") or 0)
+    if expected and written != expected:
+        raise MegaError("Download stopped early (%d of %d bytes)." % (written, expected))
+    return written
+
+
+async def download_file(f, folder_handle, tmp_path):
+    """Download one file from the folder list and decrypt it to tmp_path."""
+    await asyncio.to_thread(_download_sync, f, folder_handle, tmp_path)
+
+
+def public_file_link(f):
+    """A mega.nz link to this one file (used for files over 49 MB)."""
+    if f.get("folder_handle"):
+        return "https://mega.nz/folder/%s#%s/file/%s" % (
+            f["folder_handle"], f["folder_key"], f["h"])
+    return "https://mega.nz/file/%s#%s" % (f["h"], _b64e(f["key"]["raw"]))
+
+
+def _debug_sync(link):
+    lines = ["link: %s" % link]
+    parsed = _parse_link(link)
+    if parsed is None:
+        lines.append("result: this is NOT a MEGA link I can read")
+        return "\n".join(lines)
+    if "pw" in parsed:
+        lines.append("result: password link (#P!). Send the password with the link.")
+        return "\n".join(lines)
+
+    lines.append("type: %s" % parsed["type"])
+    lines.append("handle: %s" % parsed["handle"])
+    key_bytes = _b64d(parsed["key"])
+    lines.append("key length: %d bytes" % len(key_bytes))
+
+    try:
+        if parsed["type"] == "file":
+            info = _file_info_from_link(parsed["handle"], parsed["key"])
+            lines.append("name: %s" % info["name"])
+            lines.append("size: %d bytes" % info["size"])
+        else:
+            raw_nodes = _list_folder(parsed["handle"])
+            lines.append("nodes: %d" % len(raw_nodes))
+            files = _folder_files(parsed["handle"], parsed["key"])
+            lines.append("files: %d" % len(files))
+            for f in files[:10]:
+                lines.append("  - %s (%.1f MB)" % (f["path"], f["size"] / 1048576.0))
+            for raw in raw_nodes[:5]:
+                lines.append("  raw: h=%s t=%s s=%s" % (raw.get("h"), raw.get("t"), raw.get("s")))
+    except MegaError as exc:
+        lines.append("result: ERROR %s" % exc)
+    else:
+        lines.append("result: link opens fine")
+    return "\n".join(lines)
+
+
+async def debug_link(link):
+    """Text report for /debug — shows what MEGA answers for this link."""
+    return await asyncio.to_thread(_debug_sync, link)
