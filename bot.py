@@ -1,14 +1,11 @@
 """
-bot.py — MEGA Telegram bot (v8.5) — use together with mega_folder.py v8.5
+bot.py — MEGA Telegram bot (v8.6) — use together with mega_folder.py
 
-* Send a MEGA folder link -> opens it IMMEDIATELY (no password questions for
-  normal folders) and downloads every file inside, subfolders included.
-* ONLY really password-protected folders trigger a password prompt.
-* Files larger than Telegram's 50 MB bot limit are sent as a mega.nz link.
-* /cancel stops the current job or the password prompt.
-* /debug <link> prints the raw MEGA response structure into the chat
-  (used to diagnose folders whose files stay locked).
-* Health server answers GET, HEAD and POST (so UptimeRobot shows "Up").
+Changes in v8.6 (fixes):
+* Port fixed: uses the PORT value from the host, default 10000 (Render default).
+* Download folder is created at start (it did not exist -> download failed).
+* TMP_DIR and TEMP_DIR are both accepted (your Dockerfile used TEMP_DIR).
+* A failed Telegram send is now reported, not silently dropped.
 """
 
 import logging
@@ -30,9 +27,9 @@ from mega_folder import MegaError, MegaPasswordRequired, MegaWrongPassword
 load_dotenv()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-PORT = int(os.environ.get("PORT", "10000"))
+PORT = int(os.environ.get("PORT", "10000"))         # Render sets PORT (default 10000)
 MAX_SEND = 49 * 1024 * 1024          # Telegram bots can upload max 50 MB
-TMP_DIR = os.environ.get("TMP_DIR", "/tmp")
+TMP_DIR = os.environ.get("TMP_DIR") or os.environ.get("TEMP_DIR") or "/tmp/downloads"
 EDIT_EVERY = 4.0                     # seconds between progress-message edits
 
 logging.basicConfig(
@@ -212,6 +209,11 @@ async def _download_and_send(update: Update, context, status, info):
     last_edit = 0.0
     try:
         try:
+            os.makedirs(TMP_DIR, exist_ok=True)
+        except OSError as exc:
+            log.error("cannot create %s: %s", TMP_DIR, exc)
+
+        try:
             await status.edit_text(
                 "📂 %s\n🗂 %d file(s), %.1f MB total. Starting…" %
                 (info.get("name") or "MEGA folder", len(files), total_mb)
@@ -235,7 +237,8 @@ async def _download_and_send(update: Update, context, status, info):
                         chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
                     with open(tmp_path, "rb") as fh:
                         await update.message.reply_document(
-                            document=fh, filename=f.get("name") or "file")
+                            document=fh,
+                            filename=f.get("name") or os.path.basename(label) or "file")
                     sent += 1
                 else:
                     sent_link += 1
@@ -248,6 +251,10 @@ async def _download_and_send(update: Update, context, status, info):
             except MegaError as exc:
                 failed += 1
                 problems.append("⚠️ %s: %s" % (label, exc))
+            except TelegramError as exc:
+                failed += 1
+                log.exception("telegram send failed for %s", label)
+                problems.append("⚠️ %s: Telegram refused the file (%s)" % (label, exc))
             except Exception:
                 log.exception("download/send failed for %s", label)
                 failed += 1
@@ -305,9 +312,14 @@ async def on_error(update, context):
 
 
 def main():
-    if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN is not set — add it in Render → Environment.")
+    # start the web server FIRST, so the host can see an open port
+    # even when the settings below are wrong
     _start_health_server()
+    log.info("process started | PORT=%d | TMP_DIR=%s | token=%s",
+             PORT, TMP_DIR, "set" if BOT_TOKEN else "MISSING")
+    if not BOT_TOKEN:
+        log.error("BOT_TOKEN is not set — add it in Render → Environment, then redeploy.")
+        raise SystemExit(1)
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
